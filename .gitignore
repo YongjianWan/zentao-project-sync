@@ -1,0 +1,10 @@
+# 真实禅道数据与个人配置一律不进版本库
+out/
+state.json
+config.json
+dist/
+node_modules/
+
+# 本机杂项
+*.log
+tmp_*
