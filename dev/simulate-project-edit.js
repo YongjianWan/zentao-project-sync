@@ -10,8 +10,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import DProject from './vendor/dproject/dproject.js';
-import { paths, demoGate } from './config.js';
+import DProject from '../vendor/dproject/dproject.js';
+import { paths, demoGate } from '../scripts/config.js';
 
 const ZENTAO_ID_FIELD = '188743731';
 
@@ -108,8 +108,8 @@ export function simulateEdit(opts = {}) {
   const stateFile = opts.stateFile || P.stateFile;
   const demo = opts.demo || JSON.parse(fs.readFileSync(opts.demoTasksFile || P.demoTasksFile, 'utf8'));
 
-  if (!fs.existsSync(inFile)) throw new Error(`${inFile} 不存在，先跑 node sync.js export`);
-  if (!fs.existsSync(stateFile)) throw new Error(`${stateFile} 不存在，先跑 node sync.js export`);
+  if (!fs.existsSync(inFile)) throw new Error(`${inFile} 不存在，先跑 node scripts/sync.js export`);
+  if (!fs.existsSync(stateFile)) throw new Error(`${stateFile} 不存在，先跑 node scripts/sync.js export`);
   const stateData = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
   const project = DProject.parse(fs.readFileSync(inFile, 'utf8'));
 

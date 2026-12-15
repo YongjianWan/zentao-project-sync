@@ -11,7 +11,7 @@
  * 工作日历：周一至周五 8:00-12:00 / 13:00-17:00，共 8 小时/天。禅道按「工时」记，
  * 与 Project 按「工期×每日工时」的换算基准必须一致，这里统一 8h/天。
  */
-import DProject from './vendor/dproject/dproject.js';
+import DProject from '../vendor/dproject/dproject.js';
 
 /** 禅道任务 ID 在 XML 里用的自定义字段 FieldID（Text1）。 */
 export const ZENTAO_ID_FIELD = '188743731';

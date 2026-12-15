@@ -6,12 +6,12 @@
  * 演示脚本不能被随手一条命令跑起来。
  *
  * 直接运行本文件只创建不跑流程（排查用）：
- *   ZENTAO_SYNC_DEMO=1 node prepare-test-tasks.js
+ *   ZENTAO_SYNC_DEMO=1 node dev/prepare-test-tasks.js
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { authInfo, createTask, deleteTask, getTask, listTasks } from './zentao-rest.js';
-import { loadConfig, paths, demoGate } from './config.js';
+import { authInfo, createTask, deleteTask, getTask, listTasks } from '../scripts/zentao-rest.js';
+import { loadConfig, paths, demoGate } from '../scripts/config.js';
 
 export const DEMO_PREFIX = '[同步原型测试]';
 
@@ -36,7 +36,7 @@ function demoExecution(cfg) {
   const P = paths();
   if (cfg.demoExecution) return cfg.demoExecution;
   throw new Error(`配置里没有 demoExecution（演示新建测试任务所用迭代）。
-用 \`node sync.js executions\` 查自己项目的迭代 ID，写进 config.json 的 demoExecution。配置文件：${cfg.configFile}`);
+用 \`node scripts/sync.js executions\` 查自己项目的迭代 ID，写进 config.json 的 demoExecution。配置文件：${cfg.configFile}`);
 }
 
 /** 创建演示任务，返回 [{id, key, name, ...}]。只建 2 条，名称带前缀。 */
@@ -99,7 +99,7 @@ const runDirect = process.argv[1] && path.basename(process.argv[1]) === 'prepare
 if (runDirect) {
   (async () => {
     const demo = await createDemoTasks();
-    console.log(`[demo-tasks] 创建完成。跑完请：ZENTAO_SYNC_DEMO=1 node demo.js（会自动清理）`);
+    console.log(`[demo-tasks] 创建完成。跑完请：ZENTAO_SYNC_DEMO=1 node dev/demo.js（会自动清理）`);
     void demo;
   })().catch((e) => { console.error(`[demo-tasks] 失败：${e.message}`); process.exit(1); });
 }

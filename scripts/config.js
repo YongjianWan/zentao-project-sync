@@ -12,7 +12,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const ROOT = path.dirname(fileURLToPath(import.meta.url));
+// 仓库根 / skill 根（scripts/ 的上一层）
+export const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const CONFIG_EXAMPLE = path.join(ROOT, 'config.example.json');
 
 /** `--name=x` / `--name x` 两种写法。 */

@@ -14,8 +14,8 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { paths, demoGate } from './config.js';
-import { getTask, putTask } from './zentao-rest.js';
+import { paths, demoGate } from '../scripts/config.js';
+import { getTask, putTask } from '../scripts/zentao-rest.js';
 import { createDemoTasks, deleteDemoTasks } from './prepare-test-tasks.js';
 import { simulateEdit } from './simulate-project-edit.js';
 
@@ -57,14 +57,14 @@ async function main() {
     const [A, B] = demo.tasks;
     results.push(['1 创建演示任务', 0]);
 
-    results.push(['2 导出 export', run('【标准 2 前置】禅道 → XML（export）', ['sync.js', 'export']).pass ? 0 : 1]);
-    results.push(['3 校验本次导出', run('【格式】两套解析器校验 out/plan.xml', ['sync.js', 'validate', '--file=' + paths().planXml]).pass ? 0 : 1]);
+    results.push(['2 导出 export', run('【标准 2 前置】禅道 → XML（export）', ['scripts/sync.js', 'export']).pass ? 0 : 1]);
+    results.push(['3 校验本次导出', run('【格式】两套解析器校验 out/plan.xml', ['scripts/sync.js', 'validate', '--file=' + paths().planXml]).pass ? 0 : 1]);
 
     simulateEdit({ demo });
     console.log('\n【标准 2 前置】模拟在 Project 里改完另存（演示A 四类字段全改、演示B 只改预计开始）');
     results.push(['4 模拟 Project 改文件', 0]);
 
-    const plan1 = run('【标准 1、2】预演：列出改什么，产出写回清单（不写禅道）', ['sync.js', 'plan', '--file=' + paths().planEditedXml]);
+    const plan1 = run('【标准 1、2】预演：列出改什么，产出写回清单（不写禅道）', ['scripts/sync.js', 'plan', '--file=' + paths().planEditedXml]);
     results.push(['5 plan 预演', plan1.pass ? 0 : 1]);
     const manifest1 = findManifest();
 
@@ -78,7 +78,7 @@ async function main() {
     results.push(['6 制造冲突', r1.ok && bAfter.estStarted === conflictVal ? 0 : 1]);
 
     // 标准 2、3：应用清单
-    const apply1 = run('【标准 2、3】写回（只执行清单；演示B 那条应被点名拒绝，演示A 照常写）', ['sync.js', 'apply', '--plan=' + manifest1], true);
+    const apply1 = run('【标准 2、3】写回（只执行清单；演示B 那条应被点名拒绝，演示A 照常写）', ['scripts/sync.js', 'apply', '--plan=' + manifest1], true);
     results.push(['7 apply 写回', apply1.pass ? 0 : 1]);
 
     // 标准 3 证据：被拒那条的禅道值没被覆盖
@@ -90,14 +90,14 @@ async function main() {
     // 标准 3 的另一半：预演之后文件又变（改演示A 的预计工时）
     console.log(`\n${'='.repeat(70)}\n【标准 3】预演之后文件又变（把演示A 的预计工时再 +1），写回时该条应被拒\n${'='.repeat(70)}`);
     await bumpAWork(A);
-    const apply2 = run('【标准 3】用同一份清单再写回：演示A 这条应被点名拒绝，不得静默照写', ['sync.js', 'apply', '--plan=' + manifest1], true);
+    const apply2 = run('【标准 3】用同一份清单再写回：演示A 这条应被点名拒绝，不得静默照写', ['scripts/sync.js', 'apply', '--plan=' + manifest1], true);
     results.push(['9 文件变更后拒绝', apply2.pass ? 0 : 1]);
 
-    const verify1 = run('【标准 2】复核：apply 之后核对剩余差异', ['sync.js', 'verify', '--file=' + paths().planEditedXml]);
+    const verify1 = run('【标准 2】复核：apply 之后核对剩余差异', ['scripts/sync.js', 'verify', '--file=' + paths().planEditedXml]);
     results.push(['10 verify 复核', verify1.pass ? 0 : 1]);
 
     // 标准 1：不给清单直接写回
-    const bare = run('【标准 1】没跑预演直接写回：必须拒绝（退出码非 0）', ['sync.js', 'apply'], true);
+    const bare = run('【标准 1】没跑预演直接写回：必须拒绝（退出码非 0）', ['scripts/sync.js', 'apply'], true);
     results.push(['11 无清单拒绝', bare.pass ? 0 : 1]);
 
     // 标准 4：不在允许清单的项目。挑一个「别的项目」里真实存在的执行（只读它的元数据，
@@ -105,7 +105,7 @@ async function main() {
     const other = await pickForeignExecution();
     if (other) {
       const deny = run(`【标准 4】导出不属于允许清单的项目里的执行（${other.id} 属于项目 ${other.project}）：必须拒绝`,
-        ['sync.js', 'export', '--exec=' + other.id], true);
+        ['scripts/sync.js', 'export', '--exec=' + other.id], true);
       results.push(['12 不允许项目拒绝', deny.pass ? 0 : 1]);
     } else {
       console.log('（本机禅道没有「不在允许清单里的项目」，跳过标准 4 演示）');
@@ -128,7 +128,7 @@ async function main() {
 
 /** 找一个不属于允许清单项目的执行（只读执行列表，不碰它的任务）。 */
 async function pickForeignExecution() {
-  const { listExecutions } = await import('./zentao-rest.js');
+  const { listExecutions } = await import('../scripts/zentao-rest.js');
   const cfg = JSON.parse(fs.readFileSync(paths().configFile, 'utf8'));
   const allowed = (cfg.allowedProjects || []).map(Number);
   const all = await listExecutions();
@@ -141,7 +141,7 @@ async function bumpAWork(A) {
   const P = paths();
   const fsMod = await import('node:fs');
   const xmlPath = P.planEditedXml;
-  const DProject = (await import('./vendor/dproject/dproject.js')).default;
+  const DProject = (await import('../vendor/dproject/dproject.js')).default;
   const project = DProject.parse(fsMod.readFileSync(xmlPath, 'utf8'));
   const task = project.tasks.find((t) => t.extendedAttributes?.some((x) => String(x.fieldId) === '188743731' && x.value === String(A.id)));
   if (!task) throw new Error(`文件里找不到演示A ${A.id}`);

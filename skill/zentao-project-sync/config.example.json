@@ -1,9 +1,0 @@
-{
-  "_说明": "把本文件复制成 config.json（config.json 不进版本库），改 allowedProjects 为你自己允许同步的项目 ID。站点地址与账号不写在这里——从 zentao CLI 当前登录取。",
-  "_allowedProjects": "允许同步的项目 ID 列表。不在这个列表里的项目，导出/预演/写回一律拒绝。第一次用可以先填 1 个项目，确认没问题再放更多。",
-  "allowedProjects": [760],
-  "_defaultExecution": "可省略 --exec 时默认用的迭代 ID（可选）。用 `node sync.js executions` 查。",
-  "defaultExecution": "821",
-  "_demoExecution": "演示脚本（ZENTAO_SYNC_DEMO=1）新建测试任务所用的迭代 ID（可选）。用 `node sync.js executions` 查。",
-  "demoExecution": "821"
-}
