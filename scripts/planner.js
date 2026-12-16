@@ -70,8 +70,7 @@ function parseResolutions(input) {
   return result;
 }
 function checkDates(v, exec, toServer) {
-  if (v.estStarted && v.deadline && v.estStarted > v.deadline)
-    return '合并后开始晚于完成，请一起核对两端日期';
+  if (v.estStarted && v.deadline && v.estStarted > v.deadline) return '合并后开始晚于完成，请一起核对两端日期';
   if (toServer && exec.end && v.deadline > exec.end) return '截止日期超过迭代结束日 ' + exec.end;
   if (toServer && exec.begin && v.estStarted && v.estStarted < exec.begin)
     return '开始日期早于迭代开始日 ' + exec.begin;
@@ -79,7 +78,7 @@ function checkDates(v, exec, toServer) {
 function createEntry(ft, exec, type, accounts) {
   const v = local(ft);
   if (ft.summary || ft.multiAssigned || ft.originalName || ft.isNull || !ft.uid || ft.outlineLevel > 1)
-    throw new Error('只允许指定顶层、单人、非汇总的新增任务 UID。');
+    throw new Error('只支持新建顶层普通任务。请确认只有一个指派人，没有子任务，也未占用文本 2。');
   if (!v.name.trim() || v.name.length > 255 || !/^[a-zA-Z][a-zA-Z0-9_-]{0,39}$/.test(type || '')) {
     throw new Error('新增任务须有有效名称和明确的禅道任务类型，例如 --type=devel。');
   }
@@ -92,8 +91,7 @@ function createEntry(ft, exec, type, accounts) {
   ) {
     throw new Error('新增只支持未开始任务。请检查工时、剩余工时和实际工时。');
   }
-  if (v.assignedTo && !accounts.has(v.assignedTo))
-    throw new Error('新增任务的资源名称不是可识别的禅道账号。');
+  if (v.assignedTo && !accounts.has(v.assignedTo)) throw new Error('新增任务的资源名称不是可识别的禅道账号。');
   const bad = checkDates(v, exec, true);
   if (bad) throw new Error(bad);
   const body = { executionID: Number(exec.id), type, name: v.name, estimate: v.estimate };
@@ -103,8 +101,7 @@ function createEntry(ft, exec, type, accounts) {
 
 export function compare({ tasks, state, current, execution, options = {}, users = [], today }) {
   const { direction = 'both', resolve, create, type, link } = options;
-  if (!['both', 'pull', 'push'].includes(direction))
-    throw new Error('--direction 只能取 both、pull 或 push。');
+  if (!['both', 'pull', 'push'].includes(direction)) throw new Error('--direction 只能取 both、pull 或 push。');
   const push = direction !== 'pull',
     pull = direction !== 'push';
   const choices = parseResolutions(resolve);
@@ -113,7 +110,8 @@ export function compare({ tasks, state, current, execution, options = {}, users 
   const byId = new Map(current.map((t) => [t.id, t]));
   const seen = new Set(),
     byUid = new Map(tasks.map((t) => [t.uid, t]));
-  const issue = (id, field, reason, values = {}) => plan.issues.push({ id, field, reason, ...values });
+  const issue = (id, field, reason, values = {}) =>
+    plan.issues.push({ id, name: byId.get(id)?.name || state.tasks[id]?.name || '', field, reason, ...values });
   const note = (id, reason) => plan.notes.push({ id, reason });
   if (type && !create) throw new Error('--type 只用于 --create。');
   if (create && (!push || link)) throw new Error('--create 不能和 pull 或 --link 同用。');
@@ -171,7 +169,7 @@ export function compare({ tasks, state, current, execution, options = {}, users 
       if (createSet.delete(ft.uid)) {
         const entry = createEntry(ft, execution, type, accounts);
         if (reservedNames.has(ft.name)) {
-          throw new Error('新增任务同名，已停止以免重复创建。请先核对禅道，已有对应任务可用 --link 关联。');
+          throw new Error('新增任务同名，已停止以免重复创建。请先核对禅道，已有对应任务时选择关联。');
         }
         reservedNames.add(ft.name);
         plan.creates.push(entry);
@@ -182,9 +180,7 @@ export function compare({ tasks, state, current, execution, options = {}, users 
     const base = state.tasks[id],
       raw = byId.get(id);
     if (seen.has(id) || ft.syncId !== state.syncId || !base || base.uid !== ft.uid) {
-      throw new Error(
-        '任务 #' + id + ' 的批次、UID 或禅道 ID 不匹配。请用上次结果文件，勿改文本 1、文本 3。'
-      );
+      throw new Error('任务 #' + id + ' 的批次、UID 或禅道 ID 不匹配。请用上次结果文件，勿改文本 1、文本 3。');
     }
     seen.add(id);
     if (!raw) {
@@ -234,9 +230,9 @@ export function compare({ tasks, state, current, execution, options = {}, users 
     }
     const item = { id, name: z.name, push: {}, pull: {}, agreed: [], before: raw, file: f };
     const blocked = new Set();
-    function block(k, reason) {
+    function block(k, reason, conflict = false) {
       blocked.add(k);
-      issue(id, k, reason, { base: b[k], file: f[k], zentao: z[k] });
+      issue(id, k, reason, { base: b[k], file: f[k], zentao: z[k], conflict });
       delete item.push[k];
       delete item.pull[k];
     }
@@ -266,7 +262,7 @@ export function compare({ tasks, state, current, execution, options = {}, users 
         throw new Error('冲突选择与同步方向不一致。');
       if (choice) choices.delete(id + '.' + k);
       if (fromFile && fromServer && !choice) {
-        block(k, '两端冲突，请逐字段选择 project 或 zentao');
+        block(k, '两端冲突，请逐字段选择 Project 或禅道', true);
         continue;
       }
       if (choice === 'zentao' || (!choice && fromServer)) {
@@ -372,7 +368,11 @@ export function compare({ tasks, state, current, execution, options = {}, users 
   for (const t of current)
     if (!seen.has(t.id) && !state.tasks[t.id]) {
       if (newNames.has(t.name))
-        issue(t.id, 'task', '文件内有同名未关联行，请核对并用 --link=UID:' + t.id + ' 关联，或先区分名称');
+        issue(
+          t.id,
+          'task',
+          '文件内有同名任务。确认是同一条时，请将它与禅道任务 #' + t.id + ' 关联。不同任务请先区分名称。'
+        );
       else if (pull) plan.additions.push(t);
       else note(t.id, '禅道新增任务留待拉取');
     }

@@ -31,8 +31,11 @@ export function cliArg(name, fallback) {
 
 /** 不让 true、1e3、负数及超过精度范围的数字成为项目或任务 ID。 */
 export function positiveID(value, label = 'ID') {
-  if (!['string', 'number'].includes(typeof value) || !/^[1-9]\d*$/.test(String(value))
-      || !Number.isSafeInteger(Number(value))) {
+  if (
+    !['string', 'number'].includes(typeof value) ||
+    !/^[1-9]\d*$/.test(String(value)) ||
+    !Number.isSafeInteger(Number(value))
+  ) {
     throw new Error(`${label} 必须是正整数`);
   }
   return String(value);
@@ -81,33 +84,53 @@ export function ensureConfigExample(dataPath) {
   return target;
 }
 
-/**
- * 读配置。找不到配置就返回 null（调用方据此拒绝写回/导出）。
- * 查找顺序：--config=<路径> > 环境变量 ZENTAO_SYNC_CONFIG > <数据目录>/config.json
- * @returns {{configFile:string, allowedProjects:number[], defaultExecution:string}|null}
- */
-export function loadConfig() {
+/** 网页保存与命令行读取共用同一路径。 */
+export function resolveConfigPath() {
   const explicit = cliArg('config', process.env.ZENTAO_SYNC_CONFIG ?? paths().configFile);
   if (!explicit.trim()) throw new Error('配置路径不能为空，请核对 --config 或 ZENTAO_SYNC_CONFIG');
-  const p = path.resolve(expandPath(explicit));
+  return path.resolve(expandPath(explicit));
+}
+
+export function configSource() {
+  const p = resolveConfigPath();
   if (!fs.existsSync(p)) return null;
   let raw;
   try {
     raw = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
   } catch (e) {
-    if (e instanceof SyntaxError) throw new Error(`配置文件 ${p} 不是合法 JSON，请检查引号、逗号和编码（UTF-8）`);
+    if (e instanceof SyntaxError)
+      throw new Error(`配置文件 ${p} 不是合法 JSON，请检查引号、逗号和编码（UTF-8）`);
     throw new Error(`配置文件 ${p} 读取失败，请检查文件路径和读取权限`);
   }
+  if (!raw || Array.isArray(raw) || typeof raw !== 'object')
+    throw new Error('配置文件应为 JSON 对象，请保留原件并核对格式。');
+  return raw;
+}
+
+export function configValue(raw, allowEmpty = false) {
+  const p = resolveConfigPath();
   if (!Array.isArray(raw?.allowedProjects)) throw new Error('配置 allowedProjects 必须是正整数数组');
-  const allowedProjects = [...new Set(raw.allowedProjects.map((v, i) => Number(positiveID(v, `allowedProjects[${i}]`))))];
-  if (allowedProjects.length === 0) {
-    throw new Error(`配置文件 ${p} 的 allowedProjects 为空。至少写一个允许同步的项目 ID（示例见 config.example.json）。`);
+  const allowedProjects = [
+    ...new Set(raw.allowedProjects.map((v, i) => Number(positiveID(v, `allowedProjects[${i}]`)))),
+  ];
+  if (!allowEmpty && allowedProjects.length === 0) {
+    throw new Error(`配置文件 ${p} 的 allowedProjects 为空。请打开排期助手选择项目和迭代。`);
   }
   return {
     configFile: p,
     allowedProjects,
-    defaultExecution: raw.defaultExecution == null || raw.defaultExecution === '' ? '' : positiveID(raw.defaultExecution, 'defaultExecution'),
+    syncIdentity: raw.syncIdentity || '',
+    defaultProject: raw.defaultProject ? positiveID(raw.defaultProject, '默认项目') : '',
+    defaultExecution:
+      raw.defaultExecution == null || raw.defaultExecution === ''
+        ? ''
+        : positiveID(raw.defaultExecution, 'defaultExecution'),
   };
+}
+
+export function loadConfig() {
+  const raw = configSource();
+  return raw && configValue(raw);
 }
 
 /**
@@ -119,11 +142,15 @@ export function loadConfig() {
 export function assertAllowed(cfg, projectID, what) {
   const id = Number(positiveID(projectID, '项目 ID'));
   if (!cfg) {
-    throw new Error(`没有配置文件（config.json / --config=… / ZENTAO_SYNC_CONFIG），拒绝${what}。先复制 config.example.json 成 config.json 并填 allowedProjects。`);
+    throw new Error(
+      `没有配置文件（config.json / --config=… / ZENTAO_SYNC_CONFIG），拒绝${what}。请先在网页上选择项目和迭代。`
+    );
   }
   if (!cfg.allowedProjects.includes(id)) {
-    throw new Error(`项目 ${id} 不在允许清单 allowedProjects (${cfg.allowedProjects.join(', ')}) 里，拒绝${what}。`
-      + '要放行请改自己的 config.json（这是每个人自己的白名单，不是工具属性）。');
+    throw new Error(
+      `项目 ${id} 不在允许清单 allowedProjects (${cfg.allowedProjects.join(', ')}) 里，拒绝${what}。` +
+        '请在网页上选择本次要使用的项目和迭代。'
+    );
   }
   return id;
 }

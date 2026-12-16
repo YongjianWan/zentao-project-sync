@@ -327,6 +327,18 @@ export function mergeMSPDI(xmlText, {
     if (get(attribute(row, ZENTAO_NAME_FIELD), 'Value') || get(attribute(row, SYNC_ID_FIELD), 'Value')) {
       throw new Error(`Project 任务 UID ${uid} 的文本 2 或文本 3 已有内容，请核对关联后再创建。`);
     }
+    // 其他排期工具导出的简写任务可能只带起止日期。缺排程方式和工期时，
+    // Project 重开会把起始日改成迭代首日。只给这类普通新关联行补全手动排期。
+    // 已明确的自动排程、约束、前置任务和分时分配都不改。
+    if (!one(row,'Manual') && !one(row,'Duration') && get(row,'Start') && get(row,'Finish') &&
+        !many(row,'PredecessorLink').length && !Number(get(row,'ConstraintType')) &&
+        !enabled(get(row,'Summary')) && !enabled(get(row,'Milestone')) &&
+        !many(row,'TimephasedData').length && !minutes(row,'ActualWork')) {
+      set(row,'Manual',1);
+      set(row,'ManualStart',get(row,'Start'));
+      set(row,'ManualFinish',get(row,'Finish'));
+      refreshSchedule(row,{estStarted:get(row,'Start')},row);
+    }
     bind(byId, row, id);
     setAttribute(row, ZENTAO_ID_FIELD, id);
     setAttribute(row, ZENTAO_NAME_FIELD, name ?? get(row, 'Name'));

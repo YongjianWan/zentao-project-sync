@@ -1,7 +1,7 @@
 {
-  "_说明": "将此文件复制到数据目录并改名为 config.json。默认目录为 ~/.zentao-sync。不要在本文件填写登录信息或令牌。",
-  "_allowedProjects": "填写本人已确认可以同步的禅道项目 ID，格式为正整数数组。留空会拒绝同步。",
+  "_说明": "普通使用无需修改本文件。双击程序，在网页中登录并选择项目和迭代。此示例仅供高级配置使用，切勿在此保存登录信息。",
+  "_allowedProjects": "仅填写本人确认允许同步的禅道项目编号，格式为正整数数组。留空时无法导出或提交。",
   "allowedProjects": [],
-  "_defaultExecution": "可选。填写 executions 列出的一条迭代 ID 后，导出时可省略 --exec。",
+  "_defaultExecution": "默认迭代可选。网页保存后，导出时可直接使用所选迭代。",
   "defaultExecution": ""
 }

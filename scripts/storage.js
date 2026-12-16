@@ -131,3 +131,13 @@ export function event(id, record) {
     fs.closeSync(fd);
   }
 }
+/** 查上次有效导出，仅接受已登记的路径和与身份、迭代一致的批次。 */
+export function activeState(execution) {
+  const head = headPath(execution);
+  if (!fs.existsSync(head)) return null;
+  const { id } = parse(read(head, 'json'));
+  const state = loadState(id);
+  if (String(state.execution) !== String(execution))
+    throw new Error('上次文件的迭代信息不匹配，请核对原数据目录。');
+  return state;
+}

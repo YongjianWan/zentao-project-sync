@@ -43,8 +43,7 @@ const guard = (condition, message) => {
 };
 const hasPush = (c) => Boolean(c.action || count(c.push));
 const writes = (plan) => plan.creates.length + plan.changes.filter(hasPush).length;
-const changed = (plan) =>
-  plan.changes.length + plan.creates.length + plan.additions.length + plan.links.length;
+const changed = (plan) => plan.changes.length + plan.creates.length + plan.additions.length + plan.links.length;
 const stamp = () =>
   new Date()
     .toISOString()
@@ -55,13 +54,35 @@ const stamp = () =>
 const pendingPath = (state, uid) =>
   path.join(paths().data, 'pending', state.lineage + '-' + positiveID(uid, 'UID') + '.json');
 const out = (name) => path.join(paths().out, name);
+function outputName(execution, phase) {
+  const clean = Array.from(
+    String(execution.name || '')
+      .replace(/[\\/:*?"<>|\x00-\x1f\u202a-\u202e\u2066-\u2069]/g, ' ')
+      .trim()
+  )
+    .slice(0, 36)
+    .join('');
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const date =
+    now.getFullYear() +
+    '-' +
+    pad(now.getMonth() + 1) +
+    '-' +
+    pad(now.getDate()) +
+    '_' +
+    pad(now.getHours()) +
+    pad(now.getMinutes());
+  return [phase, clean || '迭代' + execution.id, date, randomUUID().slice(0, 6)].join('_') + '.xml';
+}
 const day = () => {
   const now = new Date();
   return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
 };
 export function config() {
   const cfg = loadConfig();
-  guard(cfg, '未找到项目配置。请运行 init --projects=项目ID，再执行 executions。');
+  guard(cfg, '请先打开排期助手（setup），选择项目和迭代。');
+  guard(!cfg.syncIdentity || cfg.syncIdentity === identity(), '登录账号或站点已切换，请重新选择项目和迭代。');
   return cfg;
 }
 async function allowed(id, project) {
@@ -84,13 +105,10 @@ function destination(file, ext) {
   guard(!fs.existsSync(file), '输出文件已存在，请换一个文件名。工具不会覆盖原文件。');
   return file;
 }
-export async function exportProject(id, target) {
+export async function exportProject(id, target, { check = () => {} } = {}) {
   return withLock(async () => {
     const execution = await allowed(id || config().defaultExecution);
-    const file = destination(
-      target ? absolute(target) : out('project-' + execution.id + '-' + stamp() + '.xml'),
-      'xml'
-    );
+    const file = destination(target ? absolute(target) : out(outputName(execution, '排期')), 'xml');
     const tasks = (await listTasks(execution.id)).map(snapshot);
     const syncId = randomUUID();
     const { xml, warnings } = buildMSPDI({
@@ -115,6 +133,7 @@ export async function exportProject(id, target) {
       tasks: {},
     };
     for (const t of tasks) state.tasks[t.id] = row(t, byId.get(t.id));
+    check();
     saveState(state, xml);
     return { execution, file, total: tasks.length, warnings };
   });
@@ -130,30 +149,45 @@ async function prepare(file, options, today) {
   const current = (await listTasks(execution.id)).map(snapshot).sort((a, b) => Number(a.id) - Number(b.id));
   const needUsers =
     options.create ||
-    parsed.tasks.some((t) => t.assignedTo && t.assignedTo !== state.tasks[t.zentaoID]?.local.assignedTo);
+    parsed.tasks.some(
+      (t) => t.zentaoID && t.assignedTo && t.assignedTo !== state.tasks[t.zentaoID]?.local.assignedTo
+    );
   const users = needUsers && options.direction !== 'pull' ? await userAccounts() : [];
   const plan = compare({ tasks: parsed.tasks, state, current, execution, users, today, options });
   for (const { uid } of plan.creates)
     guard(
       !fs.existsSync(pendingPath(state, uid)),
-      'UID ' + uid + ' 有未核实的创建记录，先核对禅道并用 --link 关联，切勿重复新建。'
+      'UID ' + uid + ' 有未核实的创建记录。请先在禅道核实结果，已有同名任务时选择关联，切勿重复新建。'
     );
   const pendingDir = path.join(paths().data, 'pending');
   if (fs.existsSync(pendingDir)) {
-    const bound = new Set(
-      [...parsed.tasks.filter((t) => t.zentaoID), ...plan.links].map((t) => Number(t.uid))
-    );
+    const bound = new Set([...parsed.tasks.filter((t) => t.zentaoID), ...plan.links].map((t) => Number(t.uid)));
     for (const name of fs.readdirSync(pendingDir)) {
       if (!name.startsWith(state.lineage + '-') || !name.endsWith('.json')) continue;
       const uid = Number(name.slice(state.lineage.length + 1, -5));
       if (!bound.has(uid))
         plan.issues.push({
           id: 'UID ' + uid,
+          name: parsed.tasks.find((ft) => ft.uid === uid)?.name || '',
           field: 'task',
-          reason: '新建请求未核实，请先查禅道和运行记录。确认存在后用 --link 关联，禁止直接重试。',
+          reason: '创建结果未核实。请先核对禅道里的同名任务，确认是同一条后再关联，不要再次新建。',
         });
     }
   }
+  const candidates = parsed.tasks.filter((t) => t.uid && !t.zentaoID && !t.isNull);
+  const unbound = new Map();
+  for (const t of current)
+    if (!state.tasks[t.id]) {
+      if (!unbound.has(t.name)) unbound.set(t.name, []);
+      unbound.get(t.name).push(t);
+    }
+  const localRows = candidates.map((ft) => ({
+    uid: ft.uid,
+    name: ft.name,
+    summary: ft.summary,
+    values: local(ft),
+    matches: (unbound.get(ft.name) || []).map(({ id, deadline, assignedTo }) => ({ id, deadline, assignedTo })),
+  }));
   const proof = {
     execution,
     syncId: state.syncId,
@@ -161,7 +195,7 @@ async function prepare(file, options, today) {
     remoteSha: sha(JSON.stringify(current)),
     plan,
   };
-  return { proof, state, xml, parsed, current };
+  return { proof, state, xml, parsed, current, localRows };
 }
 function buildResult(ctx, syncId, links = [], extra = new Map()) {
   const { execution, plan } = ctx.proof;
@@ -215,6 +249,8 @@ export async function preview(input, options, manifest, verify = false) {
     today,
     writeCount: writes(proof.plan),
     effective: changed(proof.plan),
+    taskCount: ctx.parsed.tasks.filter((t) => t.zentaoID).length,
+    localRows: ctx.localRows,
   };
   if (verify || !result.effective) return result;
   const id = randomUUID();
@@ -272,8 +308,7 @@ async function task(id, exec) {
 const transitions = { start: startTask, finish: finishTask, activate: activateTask };
 const actionGoals = ({ kind, body }) => {
   const goals = { status: kind === 'finish' ? 'done' : 'doing', left: kind === 'finish' ? 0 : body.left };
-  for (const k of ['consumed', 'assignedTo', 'realStarted', 'finishedDate'])
-    if (k in body) goals[k] = body[k];
+  for (const k of ['consumed', 'assignedTo', 'realStarted', 'finishedDate']) if (k in body) goals[k] = body[k];
   return goals;
 };
 function verifyFields(id, actual, goals, results) {
@@ -370,7 +405,7 @@ export async function apply(file, confirm) {
       '预演后禅道数据或判定发生变化，需重新预演。'
     );
     const syncId = randomUUID(),
-      target = destination(out('synced-' + m.execution.id + '-' + stamp() + '.xml'), 'xml');
+      target = destination(out(outputName(m.execution, '已同步')), 'xml');
     const completed = new Map(),
       created = [],
       links = [],
@@ -420,7 +455,7 @@ export async function apply(file, confirm) {
         const key = pendingPath(ctx.state, uid);
         guard(
           !fs.existsSync(key),
-          'UID ' + uid + ' 曾提交创建。请先读回核对并用 --link 关联，禁止重复创建。'
+          'UID ' + uid + ' 已提交过创建请求，请先确认任务已存在并关联，不要再次新建。'
         );
         exclusive(key, serialize({ uid, plan: m.id }));
         event(m.id, { phase: 'creating', uid });
@@ -452,7 +487,7 @@ export async function apply(file, confirm) {
         verifyFields(id, after, goals, results);
         guard(
           after.status === 'wait' && Number(after.consumed) === 0 && equal('left', after.left, body.estimate),
-          '新任务的状态或工时与预期不一致，须核对后使用 --link 关联。'
+          '新任务的状态或工时与预期不一致，请核对后再关联。'
         );
         links.push({ uid, id, name: after.name });
         created.push(after);

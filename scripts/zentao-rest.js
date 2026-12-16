@@ -75,6 +75,7 @@ function readCliAuth() {
 
 // 即使另一个窗口中途更新了登录信息，本次命令也不会切换站点或账号。
 let session;
+export function resetAuthCache() { session = undefined; }
 export function authInfo() {
   const mode = process.env.ZENTAO_SYNC_AUTH ?? 'file';
   if (!['file', 'cli'].includes(mode)) throw new Error('ZENTAO_SYNC_AUTH 只允许 file 或 cli');
@@ -299,6 +300,21 @@ async function list(route, key, size, label) {
     throw new Error(`${label}条数不符，预计 ${total} 条，实际 ${items.length} 条，请重新读取完整列表`);
   }
   return items;
+}
+
+// 仅把名称、状态、日期和标识传给选择页。旧站点未按项目筛选时再在本机过滤。
+function option(row) {
+  return {id:Number(positiveID(row.id)), name:String(row.name||''),status:String(row.status||''),
+    begin:dateValue(row.begin,'开始'), end:row.end==='长期'?'长期':dateValue(row.end,'结束')};
+}
+export async function listMyProjects(){
+  const rows=await list('/projects','projects',200,'项目列表');
+  return rows.map(option);
+}
+export async function listProjectExecutions(projectID){
+  const pid=positiveID(projectID,'项目 ID');
+  const rows=await list('/executions?project='+pid+'&browseType=all','executions',200,'迭代列表');
+  return rows.filter(e=>String(e.project)===pid).map(option);
 }
 
 export async function listTasks(executionID) {

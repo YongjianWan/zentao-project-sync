@@ -2,18 +2,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { paths, cliArg, positiveID, loadConfig } from './config.js';
-import { runLogin, loginPrompt } from './login.js';
+import { runWizard } from './wizard.js';
+import { writeReport } from './report.js';
+import { openInProject, openWithDefaultApp } from './webui.js';
 import { listExecutions, authInfo } from './zentao-rest.js';
 import { labels } from './planner.js';
 import { config, exportProject, preview, apply } from './engine.js';
 import { absolute, serialize, exclusive, read, decode, inspect } from './storage.js';
 
-const usage = `禅道 ↔ Microsoft Project  2.0.0
-  login                                  在本机登录，已有 CLI 登录可用 --auth=cli
+const usage = `禅道 ↔ Microsoft Project  2.1.0
+  start                                  打开本机排期助手（无参数或双击可直接打开）
+  login                                  在本机网页登录并选择项目和迭代
+  setup                                  重新选择项目和迭代，首次使用自动引导登录
   init --projects=7,9                    首次建立项目白名单，不覆盖已有配置
   doctor [--online=true]                 本地诊断，可选只读验证迭代接口
   executions                             查看允许项目下的迭代
-  export --exec=21 [--out=新文件.xml]    建立新基线，旧文件保留但旧批次停用
+  export [--exec=21] [--out=新文件.xml]    建立新基线，旧文件保留但旧批次停用
   validate --file=排期.xml               离线校验 Project XML
   plan --file=排期.xml                   双向预演，生成清单，不写禅道
     --direction=both|pull|push           双向、只拉到新 XML、只写回
@@ -23,6 +27,7 @@ const usage = `禅道 ↔ Microsoft Project  2.0.0
   apply --plan=清单.json [--confirm=码]  涉及真实写入必须确认，输出新 XML
   verify --file=结果.xml                 只读核对，仍有待处理项返回 2
 
+  --no-open                              关闭自动打开文件、报告和浏览器
 通用选项  --data=目录  --config=配置路径  --auth=file|cli  --format=text|json
 Node 版执行 node scripts/sync.js 命令，Windows 版执行 .\\zentao-sync.exe 命令。
 `;
@@ -30,7 +35,8 @@ const commands = {
   init: ['projects'],
   doctor: ['online'],
   login: [],
-  '__login-prompt': [],
+  start: [],
+  setup: [],
   executions: [],
   export: ['exec', 'out'],
   validate: ['file'],
@@ -40,12 +46,17 @@ const commands = {
   help: [],
 };
 function optionsOf(argv) {
-  const cmd = argv[2];
+  const cmd = argv[2] || 'start';
   if (!Object.hasOwn(commands, cmd)) throw new Error('未知命令。请运行 help 查看用法。');
   const allowed = new Set([...commands[cmd], 'data', 'config', 'format', 'auth']);
   const o = {};
   for (let i = 3; i < argv.length; i++) {
     const key = argv[i].split('=')[0].slice(2);
+    if (['--no-open', '--no-open=1', '--no-open=true'].includes(argv[i])) {
+      if (o.noOpen) throw new Error('--no-open 重复指定。');
+      o.noOpen = true;
+      continue;
+    }
     if (!argv[i].startsWith('--') || !allowed.has(key))
       throw new Error('参数不适用于本命令。请运行 help 查看用法。');
     o[key] = cliArg(key);
@@ -64,6 +75,7 @@ function optionsOf(argv) {
   }[cmd] ?? []) {
     if (!o[key]) throw new Error('请显式指定 --' + key + '，不自动选择上次文件或清单。');
   }
+  if (process.env.ZENTAO_SYNC_NO_OPEN === '1') o.noOpen = true;
   return o;
 }
 const show = (v) => (v === '' ? '（空）' : v == null ? '（缺失）' : String(v));
@@ -156,16 +168,16 @@ function describe(p) {
   } else if (!p.effective && !d.issues.length) lines.push('本次范围内没有待同步的差异。');
   return lines.join('\n');
 }
-export async function main(argv, { self = [] } = {}) {
-  if (!argv[2] || argv[2] === '--help' || argv[2] === 'help') {
+export async function main(argv) {
+  if (argv[2] === '--help' || argv[2] === 'help') {
     console.log(usage);
     return 0;
   }
   if (argv[2] === '--version') {
-    console.log('2.0.0');
+    console.log('2.1.0');
     return 0;
   }
-  const cmd = argv[2],
+  const cmd = argv[2] || 'start',
     o = optionsOf(argv);
   function output(data, message, code = 0) {
     if (o.format === 'json') console.log(JSON.stringify({ ok: code === 0, command: cmd, code, data }));
@@ -174,9 +186,9 @@ export async function main(argv, { self = [] } = {}) {
   }
   switch (cmd) {
     case 'login':
-      return runLogin({ self });
-    case '__login-prompt':
-      return loginPrompt();
+    case 'setup':
+    case 'start':
+      return runWizard({ mode: cmd, noOpen: !!o.noOpen, format: o.format });
     case 'init': {
       const file = absolute(o.config || process.env.ZENTAO_SYNC_CONFIG || paths().configFile);
       const cfg = {
@@ -196,8 +208,7 @@ export async function main(argv, { self = [] } = {}) {
         verified: false,
         dataDir: paths().data,
       };
-      if (o.online && !['true', 'false'].includes(o.online))
-        throw new Error('--online 只接受 true 或 false。');
+      if (o.online && !['true', 'false'].includes(o.online)) throw new Error('--online 只接受 true 或 false。');
       try {
         report.credential = Boolean(authInfo());
       } catch (e) {
@@ -213,11 +224,9 @@ export async function main(argv, { self = [] } = {}) {
         [
           '数据目录 ' + report.dataDir,
           '身份来源 ' + auth,
-          '配置 ' + (cfg ? '已就绪' : '未找到，请运行 init'),
+          '配置 ' + (cfg ? '已就绪' : '未找到，请打开排期助手（setup）选择项目'),
           report.hint ||
-            (report.verified
-              ? '只读验证成功，可见迭代 ' + report.visible + ' 个'
-              : '找到了凭据，尚未联网验证'),
+            (report.verified ? '只读验证成功，可见迭代 ' + report.visible + ' 个' : '找到了凭据，尚未联网验证'),
         ].join('\n'),
         cfg && report.credential ? 0 : 2
       );
@@ -237,11 +246,19 @@ export async function main(argv, { self = [] } = {}) {
     }
     case 'export': {
       const r = await exportProject(o.exec, o.out);
+      if (!o.noOpen && o.format !== 'json') r.opened = await openInProject(r.file);
       return output(
         r,
         [
           '已导出 ' + r.total + ' 条任务  ' + r.file,
           ...(r.warnings || []),
+          ...(r.opened === undefined
+            ? []
+            : [
+                r.opened
+                  ? '已请求 Microsoft Project 打开文件。'
+                  : '未能自动打开，请在 Project 中选择“文件 → 打开”。',
+              ]),
           '用 Project 打开并另存为 XML 后，运行 plan --file="另存后的路径"。',
         ].join('\n')
       );
@@ -268,7 +285,21 @@ export async function main(argv, { self = [] } = {}) {
       const { direction = 'both', resolve, create, type, link } = o;
       const check = cmd === 'verify';
       const p = await preview(o.file, { direction, resolve, create, type, link }, o.manifest, check);
-      return output(p, describe(p), p.plan.issues.length || (check && p.effective) ? 2 : 0);
+      let message = describe(p);
+      if (!check) {
+        try {
+          p.report = writeReport(p);
+          message += '\n预演报告 ' + p.report;
+          if (!o.noOpen && o.format !== 'json') {
+            p.opened = await openWithDefaultApp(p.report);
+            if (!p.opened) message += '\n请在浏览器里打开上面的预演报告。';
+          }
+        } catch {
+          p.reportWarning = '本机报告未能保存，请检查目录权限。请先核对逐项差异。';
+          message += '\n' + p.reportWarning;
+        }
+      }
+      return output(p, message, p.plan.issues.length || (check && p.effective) ? 2 : 0);
     }
     case 'apply': {
       const r = await apply(o.plan, o.confirm);
@@ -315,8 +346,8 @@ export async function main(argv, { self = [] } = {}) {
     }
   }
 }
-export function run(argv, self) {
-  main(argv, { self })
+export function run(argv) {
+  main(argv)
     .then((code) => {
       process.exitCode = code ?? 0;
     })
@@ -338,4 +369,4 @@ if (
   fs.existsSync(script) &&
   fs.realpathSync(process.argv[1]) === fs.realpathSync(script)
 )
-  run(process.argv, [process.execPath, script]);
+  run(process.argv);

@@ -203,3 +203,16 @@ test('多页规模的交错父子项能保持全量、层级及引用唯一', ()
     assert.equal(tasks[2 * i + 1].parentUid, tasks[2 * i].uid);
   }
 });
+test('不带排程类型和工期的简写任务首次绑定后保留日期，不覆盖已有自动排程和依赖',()=>{
+  const dates='<Start>2026-12-02T08:00:00</Start><Finish>2026-12-02T17:00:00</Finish>';
+  const run=extra=>{
+    const source=exportXml().replace('</Tasks>',local.replace('<Duration>PT3H0M0S</Duration>',extra+dates)+'</Tasks>');
+    const xml=merge(source,{links:[{uid:8,id:88,name:'本地备注行'}]});
+    check(xml);
+    return xml.match(/<Task><UID>8<\/UID>[\s\S]*?<\/Task>/)[0];
+  };
+  assert.match(run(''),/<ManualStart>2026-12-02T08:00:00<\/ManualStart>/);
+  assert.match(run(''),/<ManualDuration>PT8H0M0S<\/ManualDuration>/);
+  assert.doesNotMatch(run('<Manual>0</Manual>'),/<ManualStart>/);
+  assert.doesNotMatch(run(dependency),/<ManualStart>/);
+});
