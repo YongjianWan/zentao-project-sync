@@ -11,9 +11,12 @@
 | `CHANGELOG.md` | 版本记录；版本号与 SKILL.md 表头的 `version`、`metadata.version` 保持一致 |
 | `config.example.json` | 配置示例，同事复制成 `~/.zentao-sync/config.json` |
 | `scripts/cli.js` | exe 入口，规整命令行参数后交给 `scripts/sync.js` |
-| `scripts/sync.js` | 各子命令（login、executions、export、plan、apply、verify、validate）与三方比对、写回闸门 |
-| `scripts/zentao-rest.js` | 禅道 REST v2 读写（任务列表按 pager 分页读全）、登录态读取、实测接口限制 |
-| `scripts/login.js` | 登录窗口：另开控制台窗口输入账号密码，换令牌写 `auth.json` |
+| `scripts/sync.js` | 各子命令（login、setup、executions、export、plan、apply、verify、validate）与三方比对、写回闸门 |
+| `scripts/zentao-rest.js` | 禅道 REST v2 读写（任务列表按 pager 分页读全）、登录态读取、项目/迭代列表、实测接口限制 |
+| `scripts/login.js` | 网页登录：本机临时网页服务、登录换令牌写 `auth.json`、选项目和迭代写 `config.json` |
+| `scripts/webui.js` | 网页服务公共件：一次性口令、只绑 127.0.0.1、Host/Origin 校验、打开浏览器/默认程序、.xml 默认程序探测 |
+| `scripts/pages.js` | 登录页、选项目迭代页、结果页的 HTML（样式脚本全内联） |
+| `scripts/report.js` | 预演报告的 HTML（单文件、样式内联、不引外部资源） |
 | `scripts/config.js` | 配置加载、允许项目校验、数据目录与路径 |
 | `scripts/mspdi.js` | 禅道任务 ↔ MSPDI XML 的生成与解析 |
 | `vendor/dproject/` | 读写 Project XML 的第三方库，随仓库走，同事不用装依赖 |
@@ -27,11 +30,13 @@
 直接用 Node 跑同一套代码：
 
 ```bash
-node scripts/sync.js <login|executions|export|plan|apply|verify|validate>
+node scripts/sync.js <login|setup|executions|export|plan|apply|verify|validate>
 node dev/build.js
 ```
 
-开发机登录态：`~/.zentao-sync/auth.json` 不存在时，工具会回退到 PATH 里的 `zentao` 命令行工具的已保存登录态；正式交付包里没有这条回退路径。
+开发机登录态：`~/.zentao-sync/auth.json` 不存在时，工具会回退到 PATH 里的 `zentao` 命令行工具的已保存登录态；正式交付包里没有这条回退路径。`setup` 要利用这条回退直接进选择页需要 `ZENTAO_SYNC_DEV=1`（只在开发机上用，SKILL.md 不提）。
+
+`--no-open` 或环境变量 `ZENTAO_SYNC_NO_OPEN=1` 关掉 export 打开文件、plan 打开预演报告这两处自动打开；自动化测试和截图时用。
 
 演示脚本会在禅道里新建两条测试任务并跑完整条链路（导出、模拟改动、预演、制造冲突、写回、读回），结束自动删除测试任务：
 
