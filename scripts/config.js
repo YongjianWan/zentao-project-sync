@@ -26,6 +26,14 @@ export function cliArg(name, fallback) {
 }
 
 /**
+ * 开关型参数：出现即算开，不带值（`--no-open`），也认 `--no-open=1`。
+ * 不能用 cliArg 判开关：`--no-open` 在命令行末尾时 cliArg 会返回空串，看着像没给。
+ */
+export function cliFlag(name) {
+  return process.argv.some((a) => a === `--${name}` || a.startsWith(`--${name}=`));
+}
+
+/**
  * 展开开头的 `~`。bash 只在词首展开波浪号，`--file=~/x` 会原样传进来，
  * 所以路径参数一律过这里，文档里就能放心写 `--file=~/.zentao-sync/...`。
  */

@@ -36,6 +36,11 @@ export function authFile() {
 
 let auth = null;
 
+/** 本进程内清掉缓存的登录态（登录页刚换了令牌时用）。 */
+export function resetAuthCache() {
+  auth = null;
+}
+
 /** 读 auth.json；不存在或内容不完整返回 null。 */
 export function readAuthFile() {
   const f = authFile();
@@ -54,10 +59,11 @@ export function readAuthFile() {
  * 取当前登录信息：auth.json 优先；开发便利再回退 zentao CLI；都没有就提示去 login。
  * @returns {{server:string, account:string, token:string}}
  */
-export function authInfo() {
+export function authInfo({ allowCli = true } = {}) {
   if (auth) return auth;
   const fromFile = readAuthFile();
   if (fromFile) { auth = fromFile; return auth; }
+  if (allowCli === false) throw new Error(LOGIN_HINT);
 
   // 开发便利：auth.json 不存在且 PATH 里有 zentao CLI 时，回退用它的登录态。
   // 正式分发包里没装 CLI，走到这里会抛 ENOENT，转成统一的登录提示。
@@ -205,6 +211,52 @@ export async function userAccounts() {
     if (r.json.pager?.pageTotal) pages = r.json.pager.pageTotal;
   }
   return all.map((u) => ({ account: u.account, realname: u.realname }));
+}
+
+/**
+ * 当前登录账号能看到的项目列表（REST v2 `/projects`，实测 22.2：只列当前账号有权限的项目，
+ * 含已关闭；按 pager.pageTotal 翻页读全）。
+ * 返回 [{id, name, status, begin, end}]。
+ */
+export async function listMyProjects() {
+  const perPage = 200;
+  const all = [];
+  let pages = 1;
+  for (let page = 1; page <= pages; page++) {
+    const r = await request('GET', `/projects?recPerPage=${perPage}&pageID=${page}`);
+    if (!r.json?.projects) throw new Error(`读项目列表失败: ${r.text.slice(0, 300)}`);
+    all.push(...r.json.projects);
+    if (r.json.pager?.pageTotal) pages = r.json.pager.pageTotal;
+  }
+  return all.map((p) => ({
+    id: Number(p.id),
+    name: String(p.name ?? ''),
+    status: String(p.status ?? ''),
+    begin: String(p.begin ?? ''),
+    end: String(p.end ?? ''),
+  }));
+}
+
+/** 某个项目下的迭代（REST v2 `/executions` 按项目筛，实测 22.2）。返回 [{id,name,begin,end,status}]。 */
+export async function listProjectExecutions(projectID) {
+  const perPage = 200;
+  const all = [];
+  let pages = 1;
+  for (let page = 1; page <= pages; page++) {
+    const r = await request('GET', `/executions?project=${Number(projectID)}&recPerPage=${perPage}&pageID=${page}`);
+    if (!r.json?.executions) throw new Error(`读迭代列表失败: ${r.text.slice(0, 300)}`);
+    all.push(...r.json.executions);
+    if (r.json.pager?.pageTotal) pages = r.json.pager.pageTotal;
+  }
+  return all
+    .filter((e) => Number(e.project) === Number(projectID))
+    .map((e) => ({
+      id: Number(e.id),
+      name: String(e.name ?? ''),
+      begin: String(e.begin ?? ''),
+      end: String(e.end ?? ''),
+      status: String(e.status ?? ''),
+    }));
 }
 
 /** 项目详情（确认 ID 对应哪个项目、归属哪个产品）。 */

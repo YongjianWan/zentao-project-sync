@@ -30,8 +30,10 @@ import {
   putTask, startTask, finishTask, activateTask, userAccounts,
 } from './zentao-rest.js';
 import { buildMSPDI, readMSPDI, minutesToHours } from './mspdi.js';
-import { loadConfig, assertAllowed, ROOT, paths, cliArg as arg, expandPath } from './config.js';
-import { runLogin, loginPrompt } from './login.js';
+import { loadConfig, assertAllowed, ROOT, paths, cliArg as arg, cliFlag, expandPath } from './config.js';
+import { runLogin, announceXmlProgram } from './login.js';
+import { openWithDefaultApp } from './webui.js';
+import { buildReportHtml } from './report.js';
 
 const ZENTAO_ID_FIELD = '188743731';
 const ZENTAO_NAME_FIELD = '188743732';
@@ -154,7 +156,17 @@ async function cmdExport() {
   ensureDir(P.data);
   fs.writeFileSync(P.stateFile, JSON.stringify(stateData, null, 2), 'utf8');
   console.log(`[export] 基线写入 ${P.stateFile}（${Object.keys(baseTasks).length} 条任务）`);
-  console.log(`[export] 下一步：用 MS Project 打开 ${outFile} 改排期，另存为 XML，再跑 plan --file=<改过的文件>`);
+
+  // 用系统默认程序打开导出的 XML；--no-open 或 ZENTAO_SYNC_NO_OPEN=1 不打开
+  if (cliFlag('no-open') || process.env.ZENTAO_SYNC_NO_OPEN === '1') {
+    console.log(`[export] 已按 --no-open 不自动打开；用 MS Project 打开 ${outFile} 改排期。`);
+  } else if (openWithDefaultApp(outFile)) {
+    console.log('[export] 已用默认程序打开导出的文件。');
+    announceXmlProgram();
+  } else {
+    console.log(`[export] 没能自动打开文件；用 MS Project 打开 ${outFile} 改排期。`);
+  }
+  console.log(`[export] 改完在 Project 里「文件 → 另存为」XML，再跑 plan --file=<改过的文件>`);
   return 0;
 }
 
@@ -588,6 +600,25 @@ async function cmdPlan(xmlPath, { writeManifest }) {
   };
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
 
+  // ── 预演报告：单文件 HTML，清单写完随即生成；不阻塞主流程 ──
+  let reportPath = '';
+  try {
+    reportPath = writePreviewReport({
+      P, entries, conflicts: collectConflicts(diffs), unsynced: collectUnsynced(diffs, unsupported),
+      taskCount: tasks.length, stateData, execution, xmlPath,
+    });
+    console.log(`[plan] 预演报告：${reportPath}`);
+    if (cliFlag('no-open') || process.env.ZENTAO_SYNC_NO_OPEN === '1') {
+      console.log('[plan] 已按 --no-open 不自动打开；要看报告，用浏览器打开上面这个文件。');
+    } else if (openWithDefaultApp(reportPath)) {
+      console.log('[plan] 已用默认浏览器打开预演报告。');
+    } else {
+      console.log('[plan] 没能自动打开浏览器，请用浏览器打开上面这个文件。');
+    }
+  } catch (e) {
+    console.log(`[plan] 预演报告没生成：${e.message}（写回清单不受影响）`);
+  }
+
   console.log(`\n[plan] 写回清单：${manifestPath}`);
   console.log(`[plan] 清单里 ${entries.length} 条可写条目、${skipped.length} 条跳过。`);
   console.log('[plan] 本步骤没有写禅道。确认清单内容（预演给人看）后执行：');
@@ -598,6 +629,65 @@ async function cmdPlan(xmlPath, { writeManifest }) {
 function readPlanFile(xmlPath) {
   const { tasks, xmlText } = parseXmlTasks(xmlPath);
   return { tasks, xmlText };
+}
+
+/** 汇总冲突（带任务 ID 和名称），给预演报告用。 */
+function collectConflicts(diffs) {
+  const out = [];
+  for (const d of diffs) {
+    for (const c of d.conflicts || []) {
+      out.push({ id: d.id, name: d.name, label: c.label, base: c.base, file: c.file, zentao: c.zentao });
+    }
+  }
+  return out;
+}
+
+/**
+ * 汇总「同步不了」：computeDiff 里的 unsupported + 各任务按字段判定算出来的不支持条目
+ * （消耗只能增不能减、剩余不能为 0）。和预演表的说法保持一致。
+ */
+function collectUnsynced(diffs, unsupported) {
+  const out = [...unsupported.map((u) => ({ id: u.id, name: u.name, item: u.item, reason: u.detail }))];
+  for (const d of diffs) {
+    if (d.missing) { out.push({ id: d.id, name: d.name, item: '禅道里已不存在该任务', reason: '不从文件重建' }); continue; }
+    if (d.unknownBase) { out.push({ id: d.id, name: d.name, item: '基线里没有该任务', reason: '无法判断哪边改过，不写' }); continue; }
+    for (const f of d.fields) {
+      if (f.verdict !== 'project-changed') continue;
+      if (f.key === 'consumed' && Number(f.file) < Number(f.zentao)) {
+        out.push({ id: d.id, name: d.name, item: f.label, reason: '已消耗只能增不能减，不写' });
+      } else if (f.key === 'left' && Number(f.file) <= 0 && !d.finishIntent) {
+        out.push({ id: d.id, name: d.name, item: f.label, reason: '进行中任务剩余不能为 0，要完成请把完成度改成 100' });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 写预演报告 out/预演报告-<时间>.html，返回文件路径。
+ * 内容：总结一句 + 三块（将写回、冲突、同步不了）+ 底部「只是预演」。
+ */
+function writePreviewReport({ P, entries, conflicts, unsynced, taskCount, stateData, execution, xmlPath }) {
+  const file = path.join(P.out, `预演报告-${stamp()}.html`);
+  ensureDir(path.dirname(file));
+  const nameOf = (id) => {
+    const e = entries.find((x) => String(x.id) === String(id));
+    return e?.name || '';
+  };
+  const html = buildReportHtml({
+    createdAt: nowStr(),
+    project: String(stateData.project),
+    executionID: String(stateData.execution),
+    executionName: execution.name,
+    filePath: path.resolve(xmlPath),
+    entries,
+    conflicts,
+    unsynced,
+    taskCount,
+    nameOf,
+  });
+  fs.writeFileSync(file, html, 'utf8');
+  return file;
 }
 
 // ───────────────────────── apply ─────────────────────────
@@ -981,14 +1071,14 @@ async function cmdValidate() {
 // ───────────────────────── main ─────────────────────────
 
 /**
- * 命令入口。self 是「exe 自身 + 用户名参数」这种自重启命令的前缀（给 login 开窗口用）；
- * 直接 `node scripts/sync.js` 跑时为空。
+ * 命令入口。self 现在没用（网页登录不再另开窗口），保留参数为了 cli.js 的调用形状不变。
  */
 export async function main(argv, { self = [] } = {}) {
+  void self;
   const cmd = argv[2];
   switch (cmd) {
-    case 'login': return runLogin({ self });
-    case '__login-prompt': return loginPrompt(arg('result', ''));
+    case 'login': return runLogin();
+    case 'setup': return runLogin({ alreadyLoggedIn: true });
     case 'executions': return cmdExecutions();
     case 'export': return cmdExport();
     case 'plan': return cmdPlan(path.resolve(expandPath(arg('file', paths().planEditedXml))), { writeManifest: true });
@@ -1006,11 +1096,12 @@ export async function main(argv, { self = [] } = {}) {
 }
 
 function printUsage() {
-  console.log('用法: zentao-sync.exe <login|executions|export|plan|apply|verify|validate>');
-  console.log('  login                              在独立窗口里输入禅道账号密码登录（保存到 ~/.zentao-sync/auth.json）');
+  console.log('用法: zentao-sync.exe <login|setup|executions|export|plan|apply|verify|validate>');
+  console.log('  login                              在浏览器里登录禅道并选要同步的项目和迭代');
+  console.log('  setup                              重新选项目和迭代（已登录直接进选择页）');
   console.log('  executions                         列出允许项目下的迭代');
-  console.log('  export   --exec=<迭代ID> [--out=out/plan.xml]');
-  console.log('  plan     --file=<改过的XML> [--manifest=out/plan-时间.json]   （预演，产出写回清单）');
+  console.log('  export   [--exec=<迭代ID>] [--out=out/plan.xml] [--no-open]   （默认打开 plan.xml）');
+  console.log('  plan     --file=<改过的XML> [--manifest=out/plan-时间.json] [--no-open]   （预演，产出写回清单和预演报告）');
   console.log('  apply    --plan=<清单文件>                                    （只执行清单，逐条复核）');
   console.log('  verify   --file=<改过的XML>                                   （只核对，不写）');
   console.log('  validate [--file=<XML>]                       （文件在 dev/ 时才有第二套 Python 校验）');
