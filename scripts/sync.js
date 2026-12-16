@@ -1065,11 +1065,8 @@ async function cmdValidate() {
 
 // ───────────────────────── main ─────────────────────────
 
-/**
- * 命令入口。self 现在没用（网页登录不再另开窗口），保留参数为了 cli.js 的调用形状不变。
- */
-export async function main(argv, { self = [] } = {}) {
-  void self;
+/** 命令入口。argv[2] 是子命令。 */
+export async function main(argv) {
   const cmd = argv[2];
   switch (cmd) {
     case 'login': return runLogin();
@@ -1115,8 +1112,7 @@ const isEntry = Boolean(invoked) && (() => {
   }
 })();
 if (isEntry) {
-  // login 要另开窗口，自重启前缀是「node + 本脚本」；exe 的前缀在 cli.js 里给
-  main(process.argv, { self: [process.execPath, fileURLToPath(import.meta.url)] })
+  main(process.argv)
     .then((code) => process.exit(code ?? 0)).catch((e) => {
       console.error(`[sync] 失败：${e.message || e}`);
       process.exit(1);
