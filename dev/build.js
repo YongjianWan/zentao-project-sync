@@ -19,7 +19,9 @@ const DIST_DIR = path.join(ROOT, 'dist');
 const EXE_NAME = 'zentao-sync.exe';
 const ZIP_NAME = 'zentao-project-sync.zip';
 // 发给同事的文件（其余一律不进包）
-const PACK_FILES = ['SKILL.md', 'README.md', 'config.example.json'];
+const PACK_FILES = ['SKILL.md', 'README.md', 'config.example.json', 'CHANGELOG.md'];
+// 整目录进包（目录里的文件全带）
+const PACK_DIRS = ['references'];
 
 function buildExe() {
   fs.mkdirSync(DIST_DIR, { recursive: true });
@@ -48,15 +50,29 @@ function buildZip(exePath) {
     if (!fs.existsSync(src)) throw new Error(`${src} 不存在，停止`);
     fs.copyFileSync(src, path.join(tmpParent, f));
   }
+  for (const d of PACK_DIRS) {
+    const srcDir = path.join(ROOT, d);
+    if (!fs.existsSync(srcDir)) throw new Error(`${srcDir} 不存在，停止`);
+    const destDir = path.join(tmpParent, d);
+    fs.mkdirSync(destDir, { recursive: true });
+    for (const f of fs.readdirSync(srcDir)) {
+      const src = path.join(srcDir, f);
+      if (!fs.statSync(src).isFile()) throw new Error(`${src} 不是文件，references 下不放子目录，停止`);
+      fs.copyFileSync(src, path.join(destDir, f));
+    }
+  }
   fs.copyFileSync(exePath, path.join(tmpParent, EXE_NAME));
 
   // Windows 自带 tar.exe（System32 下的 bsdtar）打包，路径用正斜杠（unzip 不再警告）。
   // 不用 PATH 里的 tar：Git Bash 的 GNU tar 不认 -a，也不在 Windows 上默认存在。
+  // --options hdrcharset=UTF-8：zip 头写 UTF-8 标志位，中文文件名（references/ 下的文件）
+  // 在别的解压工具里也显示正常；不加时 bsdtar 把中文名按本地代码页写，换台机器打开是乱码。
   const tarExe = process.env.SystemRoot
     ? path.join(process.env.SystemRoot, 'System32', 'tar.exe')
     : 'tar';
   if (!fs.existsSync(tarExe) && tarExe !== 'tar') throw new Error(`找不到 ${tarExe}，停止`);
-  execFileSync(tarExe, ['-a', '-c', '-f', zipPath, '-C', tmpParent, ...PACK_FILES, EXE_NAME], { stdio: 'inherit' });
+  const memberPaths = [...PACK_FILES, ...PACK_DIRS, EXE_NAME].map((p) => p.split(path.sep).join('/'));
+  execFileSync(tarExe, ['--options', 'hdrcharset=UTF-8', '-a', '-c', '-f', zipPath, '-C', tmpParent, ...memberPaths], { stdio: 'inherit' });
   fs.rmSync(tmpParent, { recursive: true, force: true });
   if (!fs.existsSync(zipPath)) throw new Error('tar 没有产出 zip，停止');
   console.log(`[build] zip ${zipPath}（${(fs.statSync(zipPath).size / 1024 / 1024).toFixed(1)} MB）`);
