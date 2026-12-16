@@ -181,7 +181,9 @@ ${brand()}
     if (boot.deadline <= 0) { cd.textContent = ''; return; }
     var left = Math.max(0, Math.floor((boot.deadline - Date.now()) / 1000));
     var m = Math.floor(left / 60), s = left % 60;
-    cd.textContent = '本页 ' + boot.ttlMinutes + ' 分钟内有效，剩余 ' + m + ' 分 ' + (s < 10 ? '0' + s : s) + ' 秒。';
+    var ttl = String(boot.ttlMinutes);
+    if (/^\d+$/.test(ttl)) ttl += ' 分钟';
+    cd.textContent = '本页 ' + ttl + '内有效，剩余 ' + m + ' 分 ' + (s < 10 ? '0' + s : s) + ' 秒。';
     if (left <= 0 && !expired) {
       expired = true;
       timeoutBox.hidden = false;

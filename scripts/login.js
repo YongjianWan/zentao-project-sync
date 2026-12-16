@@ -30,8 +30,13 @@ import {
 } from './webui.js';
 import { loginPage, selectPage, resultPage } from './pages.js';
 
-/** 整个流程的超时（毫秒）。 */
-const TIMEOUT_MS = 5 * 60 * 1000;
+/**
+ * 整个流程的超时（毫秒）。默认 5 分钟；ZENTAO_SYNC_TIMEOUT_SEC 只在开发和自测时
+ * 用来把等待缩短（正式交付包不设这个变量）。
+ */
+const TIMEOUT_MS = Number(process.env.ZENTAO_SYNC_TIMEOUT_SEC) > 0
+  ? Number(process.env.ZENTAO_SYNC_TIMEOUT_SEC) * 1000
+  : 5 * 60 * 1000;
 
 function normalizeServer(raw) {
   let s = String(raw || '').trim().replace(/\/+$/, '');
@@ -194,7 +199,7 @@ export async function runLogin({ alreadyLoggedIn = false } = {}) {
         sendHtml(res, loginPage({
           prefill: prev,
           deadline,
-          ttlMinutes: Math.round(TIMEOUT_MS / 60000),
+          ttlMinutes: TIMEOUT_MS >= 60000 ? Math.round(TIMEOUT_MS / 60000) : `${Math.round(TIMEOUT_MS / 1000)} 秒`,
         }));
         return;
       }
@@ -313,7 +318,9 @@ export async function runLogin({ alreadyLoggedIn = false } = {}) {
 
   const timer = setTimeout(() => {
     if (closed) return;
-    console.log(`\n超时：${Math.round(TIMEOUT_MS / 60000)} 分钟内没有完成，网页服务已关闭。可以重新运行这个命令。`);
+    const minutes = TIMEOUT_MS / 60000;
+    const ttl = minutes >= 1 ? `${Math.round(minutes)} 分钟` : `${Math.round(TIMEOUT_MS / 1000)} 秒`;
+    console.log(`\n超时：${ttl}内没有完成，网页服务已关闭。可以重新运行这个命令。`);
     console.log(`（刚才那个地址已经不能用了：${openUrl}）`);
     finish(1);
   }, TIMEOUT_MS);
