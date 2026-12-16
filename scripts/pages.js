@@ -181,8 +181,8 @@ ${brand()}
     if (boot.deadline <= 0) { cd.textContent = ''; return; }
     var left = Math.max(0, Math.floor((boot.deadline - Date.now()) / 1000));
     var m = Math.floor(left / 60), s = left % 60;
-    var ttl = String(boot.ttlMinutes);
-    if (/^\d+$/.test(ttl)) ttl += ' 分钟';
+    // 模板里不要写 \d 这类转义：外层是模板字符串，\d 会被吃掉变成 d。
+    var ttl = typeof boot.ttlMinutes === 'number' ? boot.ttlMinutes + ' 分钟' : String(boot.ttlMinutes);
     cd.textContent = '本页 ' + ttl + '内有效，剩余 ' + m + ' 分 ' + (s < 10 ? '0' + s : s) + ' 秒。';
     if (left <= 0 && !expired) {
       expired = true;
