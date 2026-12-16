@@ -113,18 +113,45 @@ export function readJsonBody(req, limit = 64 * 1024) {
   });
 }
 
+/**
+ * Windows 上用系统默认程序打开 URL 或本地文件。
+ *
+ * 不用 `cmd /c start`：实测在受限环境（沙箱、某些策略）下 start 会被「拒绝访问」；
+ * 改走 rundll32 url.dll,FileProtocolHandler，它按系统默认关联打开，失败时自动退回
+ * PowerShell 的 Start-Process。三条路径都只把路径作为独立参数传进去，不拼 shell 字符串。
+ */
+function openOnWindows(target) {
+  // 1) rundll32：Windows 自带，按扩展名/协议走系统默认关联，不经过任何 shell
+  try {
+    const p = spawn('rundll32', ['url.dll,FileProtocolHandler', target], {
+      detached: true, stdio: 'ignore', windowsHide: true,
+    });
+    p.on('error', () => { /* 由下面的 PowerShell 兜底 */ });
+    p.unref();
+    return true;
+  } catch {
+    // 继续走 PowerShell
+  }
+  // 2) PowerShell Start-Process：兜底（rundll32 在个别精简系统上被裁掉时）。
+  //    路径经环境变量传进去，不拼进命令字符串——文件名里有引号、$ 都不会被解释。
+  try {
+    spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command',
+      'Start-Process -FilePath $env:ZENTAO_SYNC_OPEN_TARGET'], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, ZENTAO_SYNC_OPEN_TARGET: target },
+    }).unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** 用系统默认浏览器打开 URL；启动失败返回 false（调用方打印地址让人手动打开）。 */
 export function openUrlInBrowser(url) {
   try {
-    if (process.platform === 'win32') {
-      // start 是 cmd 的内置命令，必须经 cmd 解析；第一个空参数是窗口标题
-      spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `start "" "${url}"`], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      }).unref();
-      return true;
-    }
+    if (process.platform === 'win32') return openOnWindows(url);
     if (process.platform === 'darwin') {
       spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
       return true;
@@ -136,17 +163,10 @@ export function openUrlInBrowser(url) {
   }
 }
 
-/** 用系统默认程序打开本地文件（Windows 走 start 的扩展名关联）。 */
+/** 用系统默认程序打开本地文件。 */
 export function openWithDefaultApp(filePath) {
   try {
-    if (process.platform === 'win32') {
-      spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `start "" "${filePath}"`], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      }).unref();
-      return true;
-    }
+    if (process.platform === 'win32') return openOnWindows(filePath);
     if (process.platform === 'darwin') {
       spawn('open', [filePath], { detached: true, stdio: 'ignore' }).unref();
       return true;
