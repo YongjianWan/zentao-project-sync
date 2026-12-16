@@ -33,44 +33,74 @@ function authorized(req, secret, port) {
 /**
  * 在 127.0.0.1 的随机端口起一个服务。
  * handler(restPath, req, res) 里 restPath 是去掉口令段之后的路径（例如 `/login`）。
+ *
+ * 两个关闭期的坑（实测踩到过）：
+ * - 关闭后浏览器可能再发请求（刷新、预取）。这时 server.address() 已是 null，
+ *   端口必须在 listen 时记下来用，不能现读；端口固定的 127.0.0.1 地址已经不可写，
+ *   这类请求直接丢弃，不写响应、不抛错。
+ * - close() 只等现有连接结束。浏览器开着 keep-alive 连接时会一直挂着，
+ *   所以关闭时主动断开所有空闲连接，并给整体关闭设一个上限。
+ *
  * @returns {Promise<{port:number, url:(secret:string)=>string, close:()=>Promise<void>}>}
  */
 export function startLocalServer({ secret, handler }) {
   return new Promise((resolve, reject) => {
+    let port = 0;
+    let closing = false;
     const server = http.createServer((req, res) => {
-      const port = server.address().port;
-      if (!authorized(req, secret, port)) {
-        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('403：这个地址缺少本次运行的一次性口令，拒绝访问。');
+      if (closing) {
+        // 服务正在关闭：这个请求的响应已经没意义，丢弃连接即可（重复调用 destroy 无副作用）
+        req.socket?.destroy();
         return;
       }
       let url;
       try {
         url = new URL(req.url, 'http://127.0.0.1');
       } catch {
-        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('400：请求地址不合法。');
+        writePlain(res, 400, '400：请求地址不合法。');
+        return;
+      }
+      if (!authorized(req, secret, port)) {
+        writePlain(res, 403, '403：这个地址缺少本次运行的一次性口令，拒绝访问。');
         return;
       }
       const rest = url.pathname.split('/').slice(2).map(decodeURIComponent).join('/');
       const restPath = rest ? `/${rest}` : '/';
       Promise.resolve(handler(restPath, url, req, res)).catch(() => {
         if (!res.headersSent) sendJson(res, 500, { ok: false, error: '页面服务内部错误，请回到 AI 助手重试' });
-        else res.end();
       });
     });
-    server.once('error', reject);
+    server.once('error', (e) => {
+      if (closing) return; // 关闭过程中 socket 被断开的错误，不影响退出
+      reject(e);
+    });
     server.listen(0, '127.0.0.1', () => {
+      port = server.address().port;
       resolve({
-        port: server.address().port,
-        url: (s) => `http://127.0.0.1:${server.address().port}/${s}`,
-        close: () => new Promise((done) => server.close(() => done())),
+        port,
+        url: (s) => `http://127.0.0.1:${port}/${s}`,
+        close: () => {
+          closing = true;
+          server.closeAllConnections?.();
+          return new Promise((done) => {
+            const t = setTimeout(done, 3000); // 上限：个别环境 closeAllConnections 不生效也不无限等
+            t.unref?.();
+            server.close(() => { clearTimeout(t); done(); });
+          });
+        },
       });
     });
   });
 }
 
+function writePlain(res, code, text) {
+  if (res.headersSent) return;
+  res.writeHead(code, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end(text);
+}
+
 export function sendHtml(res, html) {
+  if (res.headersSent) return;
   res.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -80,6 +110,7 @@ export function sendHtml(res, html) {
 }
 
 export function sendJson(res, code, obj) {
+  if (res.headersSent) return;
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',

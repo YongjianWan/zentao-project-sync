@@ -292,8 +292,10 @@ export async function runLogin({ alreadyLoggedIn = false } = {}) {
           const r = saveSelection(pid, eid);
           if (!r.ok) { sendJson(res, 200, r); return; }
           console.log(`[setup] 已保存：allowedProjects ${r.added ? '追加' : '已有'} ${pid}，defaultExecution=${eid}（${r.configFile}）`);
+          // 等响应真正写完再通知主流程关服务：否则响应可能被关掉，页面上看到的是「没返回结果」
+          res.once('finish', () => finish(0));
+          res.once('close', () => finish(0));
           sendJson(res, 200, { ok: true });
-          finish(0);
         } catch (e) {
           sendJson(res, 200, { ok: false, error: String(e.message || e) });
         }
