@@ -12,7 +12,7 @@
 | `config.example.json` | 配置示例，同事复制成 `~/.zentao-sync/config.json` |
 | `scripts/cli.js` | exe 入口，规整命令行参数后交给 `scripts/sync.js` |
 | `scripts/sync.js` | 各子命令（login、executions、export、plan、apply、verify、validate）与三方比对、写回闸门 |
-| `scripts/zentao-rest.js` | 禅道 REST v2 读写、登录态读取、实测接口限制 |
+| `scripts/zentao-rest.js` | 禅道 REST v2 读写（任务列表按 pager 分页读全）、登录态读取、实测接口限制 |
 | `scripts/login.js` | 登录窗口：另开控制台窗口输入账号密码，换令牌写 `auth.json` |
 | `scripts/config.js` | 配置加载、允许项目校验、数据目录与路径 |
 | `scripts/mspdi.js` | 禅道任务 ↔ MSPDI XML 的生成与解析 |
@@ -70,3 +70,5 @@ exe 和 zip 不进版本库，`dist/` 在 `.gitignore` 里。
 ## 改文档时的版本约定
 
 改 `SKILL.md` 表头的 `version` 与 `metadata.version` 时同步改 `CHANGELOG.md` 最新条目，两处与 `CHANGELOG.md` 三者一致。`validation` 按实际验证状态填。
+
+写回清单的格式版本（`MANIFEST_VERSION`，`scripts/sync.js`）改过时，`references/异常情况处理.md` 里「清单版本〈N〉不认识」那一行的 N 要同步改。

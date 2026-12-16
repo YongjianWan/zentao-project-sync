@@ -35,7 +35,7 @@ import { runLogin, loginPrompt } from './login.js';
 
 const ZENTAO_ID_FIELD = '188743731';
 const ZENTAO_NAME_FIELD = '188743732';
-const MANIFEST_VERSION = 1;
+const MANIFEST_VERSION = 2;
 
 function ensureDir(dir) {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -154,7 +154,7 @@ async function cmdExport() {
   ensureDir(P.data);
   fs.writeFileSync(P.stateFile, JSON.stringify(stateData, null, 2), 'utf8');
   console.log(`[export] 基线写入 ${P.stateFile}（${Object.keys(baseTasks).length} 条任务）`);
-  console.log(`[export] 下一步：用 MS Project 打开 ${outFile} 改排期，另存为 XML，再跑 plan --file=<新文件>`);
+  console.log(`[export] 下一步：用 MS Project 打开 ${outFile} 改排期，另存为 XML，再跑 plan --file=<改过的文件>`);
   return 0;
 }
 
@@ -173,7 +173,8 @@ const FIELDS = [
 function fileValuesOf(ft) {
   return {
     estStarted: ft.start || '',
-    deadline: ft.deadline || ft.finish || '',
+    // 禅道「截止日期」对应 Project 的「完成时间」Finish；文件里的 Deadline 元素不读（见 mspdi.js taskFromZentao 注释）
+    deadline: ft.finish || '',
     estimate: minutesToHours(ft.workMin),
     left: minutesToHours(ft.remainingWorkMin),
     consumed: minutesToHours(ft.actualWorkMin),
@@ -201,7 +202,6 @@ function parseXmlTasks(xmlPath) {
       originalName,
       start: (dpT.start || '').slice(0, 10),
       finish: (dpT.finish || '').slice(0, 10),
-      deadline: (dpT.deadline || '').slice(0, 10),
       workMin: Number(dpT.work) || 0,
       remainingWorkMin: Number(dpT.remainingWork) || 0,
       actualWorkMin: Number(dpT.actualWork) || 0,
@@ -294,16 +294,34 @@ function computeDiff(fileTasks, stateData, current, rawByID) {
       fields.push({ key, label, kind, base: bv, file: fv, zentao: cv, verdict });
     }
 
-    // 完成意图：文件里打到 100%，或剩余清零（且禅道侧原来还有剩余）
-    const finishIntent = (ft.percentComplete >= 100 || (ft.remainingWorkMin === 0 && Number(curVals.left) > 0))
+    // ── 三个状态动作：只在「文件相对基线确有对应改动」时触发，相关字段有冲突时不触发 ──
+    // 只看文件当前状态不行：导出后别人在禅道把剩余改成 4，文件没动仍是 0，
+    // 旧写法会把它判成「完成」。基线是唯一能回答「文件改过没有」的依据。
+    const conflictKeys = new Set(conflicts.map((c) => c.key));
+    // 基线里没有完成度（早于本版导出的 state.json）：完成度相关的触发条件一律不成立，
+    // 没有基准就判断不了「改过没有」；剩余工时那两条按基线里的剩余照样能判断。
+    const baseHasPct = String(baseVals.progress ?? '') !== '';
+    const basePct = Number(baseVals.progress);
+    const filePct = ft.percentComplete;
+
+    // 完成：文件完成度从不到 100 改成 100，或文件剩余从大于 0 改成 0
+    const finishRaw = ((baseHasPct && basePct < 100 && filePct >= 100)
+      || (Number(baseVals.left) > 0 && Number(fileVals.left) <= 0))
       && !['done', 'closed', 'cancel'].includes(cur.status);
-    // 开始意图：禅道还是 wait，但文件里有了消耗（仅改剩余不算开始，那是改预计）
-    const startIntent = cur.status === 'wait'
-      && (Number(fileVals.consumed) > 0 || finishIntent);
-    // 反激活意图：禅道是「已完成」，但文件里完成度不到 100 或有剩余工时。
+    // 开始：禅道还是待开始，且文件已消耗相对基线增加了（仅改剩余不算开始，那是改预计）
+    const startRaw = cur.status === 'wait'
+      && !equalByType('num', fileVals.consumed, baseVals.consumed)
+      && Number(fileVals.consumed) > Number(baseVals.consumed || 0);
+    // 重新激活：禅道已完成，文件完成度从 100 改小，或剩余从 0 改成大于 0。
     // closed / cancel 是终态，不能反激活，也不进这条判定。
-    const reactivateIntent = cur.status === 'done'
-      && (ft.percentComplete < 100 || Number(fileVals.left) > 0);
+    const reactRaw = cur.status === 'done'
+      && ((baseHasPct && basePct >= 100 && filePct < 100)
+        || (Number(baseVals.left) === 0 && Number(fileVals.left) > 0));
+
+    // 动作要写剩余、已消耗；这两项有冲突时动作不触发（任务本身已进冲突清单）
+    const finishIntent = finishRaw && !conflictKeys.has('left') && !conflictKeys.has('consumed');
+    const startIntent = !finishIntent && startRaw && !conflictKeys.has('consumed') && !conflictKeys.has('left');
+    const reactivateIntent = !finishIntent && !startIntent && reactRaw && !conflictKeys.has('left');
 
     // 项目独有 / 禅道改不动的东西，列出来不悄悄丢
     if (ft.predecessors.length > 0) {
@@ -334,7 +352,10 @@ function computeDiff(fileTasks, stateData, current, rawByID) {
       }
     }
 
-    diffs.push({ id, name: displayName, fields, conflicts, finishIntent, startIntent, reactivateIntent, file: ft, cur, base });
+    diffs.push({
+      id, name: displayName, fields, conflicts, conflictKeys,
+      finishIntent, startIntent, reactivateIntent, file: ft, cur, base,
+    });
   }
 
   const fileIDs = new Set(fileTasks.map((t) => t.zentaoID));
@@ -350,6 +371,30 @@ function interestingDiffs(diffs) {
   return diffs.filter((d) => d.missing || d.unknownBase || d.conflicts.length > 0
     || d.fields.some((f) => f.verdict !== 'same')
     || d.finishIntent || d.startIntent || d.reactivateIntent);
+}
+
+/**
+ * 三个状态动作实际要写的值。预演表和写回清单共用这一份，
+ * 预演表显示的就是写回时要写的；下限值（0.01、按预计工时兜底等）原样显示，不悄悄替换。
+ */
+function plannedIntentValues(d, kind) {
+  const fv = fileValuesOf(d.file);
+  if (kind === 'finish') {
+    const beforeConsumed = Number(d.cur.consumed) || 0;
+    const targetConsumed = Math.max(Number(fv.consumed) || 0, beforeConsumed, Number(fv.estimate) || 0);
+    const currentConsumed = Math.max(0.01, Number((targetConsumed - beforeConsumed).toFixed(2)));
+    return { consumed: targetConsumed, currentConsumed, left: 0 };
+  }
+  if (kind === 'start') {
+    return {
+      consumed: Math.max(Number(d.cur.consumed) || 0, Number(fv.consumed) || 0),
+      left: Math.max(Number(fv.left) || 0, 0.01),
+    };
+  }
+  if (kind === 'reactivate') {
+    return { left: Math.max(Number(fv.left) || Number(fv.estimate) || 1, 0.01) };
+  }
+  return null;
 }
 
 function printDiffReport(diffs, unsupported, missingInFile) {
@@ -379,9 +424,19 @@ function printDiffReport(diffs, unsupported, missingInFile) {
         else mark = '两边同值·无需写';
         rows.push(['•', d.id, d.name, f.label, `${f.base} → ${f.file}`, `禅道现=${f.zentao}`, mark]);
       }
-      if (d.finishIntent) rows.push(['•', d.id, d.name, '(完成)', `完成度=${d.file.percentComplete}% 剩余=${fileValuesOf(d.file).left}h`, `状态=${d.cur.status}`, '→ 走 finish 置完成']);
-      else if (d.startIntent && d.cur.status === 'wait') rows.push(['•', d.id, d.name, '(开始)', `已消耗=${fileValuesOf(d.file).consumed}h`, `状态=${d.cur.status}`, '→ 走 start 置进行中']);
-      else if (d.reactivateIntent) rows.push(['•', d.id, d.name, '(重新激活)', `完成度=${d.file.percentComplete}% 剩余=${fileValuesOf(d.file).left}h`, `状态=${d.cur.status}`, '→ 走 activate 退回进行中']);
+      if (d.finishIntent) {
+        const pv = plannedIntentValues(d, 'finish');
+        rows.push(['•', d.id, d.name, '(完成)', `完成度=${d.file.percentComplete}% 剩余=${fileValuesOf(d.file).left}h`, `状态=${d.cur.status}`,
+          `→ 走 finish 置完成：已消耗写 ${pv.consumed}h（本次消耗 ${pv.currentConsumed}h），剩余写 0`]);
+      } else if (d.startIntent && d.cur.status === 'wait') {
+        const pv = plannedIntentValues(d, 'start');
+        rows.push(['•', d.id, d.name, '(开始)', `已消耗=${fileValuesOf(d.file).consumed}h`, `状态=${d.cur.status}`,
+          `→ 走 start 置进行中：已消耗写 ${pv.consumed}h，剩余写 ${pv.left}h`]);
+      } else if (d.reactivateIntent) {
+        const pv = plannedIntentValues(d, 'reactivate');
+        rows.push(['•', d.id, d.name, '(重新激活)', `完成度=${d.file.percentComplete}% 剩余=${fileValuesOf(d.file).left}h`, `状态=${d.cur.status}`,
+          `→ 走 activate 退回进行中：剩余写 ${pv.left}h`]);
+      }
     }
     table(['', 'ID', '任务', '字段', '基线 → 文件', '禅道现状', '判定'], rows);
   }
@@ -456,23 +511,36 @@ function buildManifestEntries(diffs) {
     }
 
     const fv = fileValuesOf(d.file);
+    // 动作条目带上「预演时算好的实际写入值」：apply 照这些值写，预演表显示的就是真写的，
+    // 不等到写回时再按现场值重算（那样预演显示的和真写下去的会不一致）。
     if (finish) {
+      const pv = plannedIntentValues(d, 'finish');
       entries.push({
         kind: 'finish', id: d.id, name: d.name, statusAtPlan: d.cur.status,
         filePercent: d.file.percentComplete, fileLeft: fv.left, fileConsumed: fv.consumed,
         fileEstimate: fv.estimate, fileEstStarted: fv.estStarted, fileDeadline: fv.deadline,
+        plannedConsumed: pv.consumed, plannedCurrentConsumed: pv.currentConsumed,
+        consumedAtPlan: String(d.cur.consumed ?? ''), leftAtPlan: String(d.cur.left ?? ''),
+        basePercent: String(d.base?.progress ?? ''), baseLeft: String(d.base?.left ?? ''), baseConsumed: String(d.base?.consumed ?? ''),
       });
     } else if (start) {
+      const pv = plannedIntentValues(d, 'start');
       entries.push({
         kind: 'start', id: d.id, name: d.name, statusAtPlan: d.cur.status,
         fileConsumed: fv.consumed, fileLeft: fv.left, fileEstStarted: fv.estStarted,
         assignedToAtPlan: d.cur.assignedTo, fileAssignedTo: fv.assignedTo,
+        plannedConsumed: pv.consumed, plannedLeft: pv.left,
+        consumedAtPlan: String(d.cur.consumed ?? ''), leftAtPlan: String(d.cur.left ?? ''),
+        basePercent: String(d.base?.progress ?? ''), baseLeft: String(d.base?.left ?? ''), baseConsumed: String(d.base?.consumed ?? ''),
       });
     } else if (react) {
+      const pv = plannedIntentValues(d, 'reactivate');
       entries.push({
         kind: 'reactivate', id: d.id, name: d.name, statusAtPlan: d.cur.status,
         fileLeft: fv.left, fileEstimate: fv.estimate,
         assignedToAtPlan: d.cur.assignedTo, fileAssignedTo: fv.assignedTo,
+        plannedLeft: pv.left,
+        basePercent: String(d.base?.progress ?? ''), baseLeft: String(d.base?.left ?? ''), baseConsumed: String(d.base?.consumed ?? ''),
       });
     }
   }
@@ -542,6 +610,11 @@ function validateEntry(e, curNow, fileNow) {
   if (!curNow) return '禅道里已不存在该任务';
   const statusChanged = () => (curNow.status !== e.statusAtPlan
     ? `任务状态已变（预演时 ${e.statusAtPlan}，现在 ${curNow.status}），不写` : null);
+  // 动作按「文件相对基线改过」才在预演时触发；apply 时用清单里记的基线值重放同样的判定，
+  // 文件在预演之后改回去（例如完成度又从 100 改回 50）也能识别出来。
+  const baseLeft = Number(e.baseLeft);
+  const basePct = Number(e.basePercent);
+  const hasPct = String(e.basePercent ?? '') !== '';
 
   if (e.kind === 'field') {
     if (!equalByType(e.dtype, curNow[e.key], e.zentaoAtPlan)) {
@@ -557,20 +630,31 @@ function validateEntry(e, curNow, fileNow) {
   if (e.kind === 'finish') {
     const fv = fileNow ? fileValuesOf(fileNow) : null;
     if (!fv) return '文件里已没有该任务';
-    const stillFinish = (fileNow.percentComplete >= 100 || (fileNow.remainingWorkMin === 0 && Number(curNow.left) > 0));
+    const stillFinish = ((hasPct && basePct < 100 && fileNow.percentComplete >= 100)
+      || (baseLeft > 0 && Number(fv.left) <= 0));
     if (!stillFinish) return '预演后文件不再是「完成」意图，不写';
     if (Number(fv.consumed) !== Number(e.fileConsumed)) return `预演后文件已消耗变了（预演 ${e.fileConsumed}，现在 ${fv.consumed}），不写`;
+    if (!equalByType('num', curNow.consumed, e.consumedAtPlan)) {
+      return `预演后禅道已消耗已变（预演时 ${e.consumedAtPlan}，现在 ${curNow.consumed ?? ''}），不写`;
+    }
     return statusChanged();
   }
   if (e.kind === 'start') {
     const fv = fileNow ? fileValuesOf(fileNow) : null;
     if (!fv) return '文件里已没有该任务';
+    if (!(Number(fv.consumed) > Number(e.baseConsumed ?? 0))) return '预演后文件不再是「开始」意图，不写';
     if (Number(fv.consumed) < Number(e.fileConsumed) || Number(fv.consumed) <= 0) return '预演后文件已消耗变了，不写';
+    if (!equalByType('num', curNow.consumed, e.consumedAtPlan)) {
+      return `预演后禅道已消耗已变（预演时 ${e.consumedAtPlan}，现在 ${curNow.consumed ?? ''}），不写`;
+    }
     return statusChanged();
   }
   if (e.kind === 'reactivate') {
     if (!fileNow) return '文件里已没有该任务';
-    if (fileNow.percentComplete >= 100 && Number(fileValuesOf(fileNow).left) <= 0) return '预演后文件不再是「未完成」意图，不写';
+    const fvNow = fileValuesOf(fileNow);
+    const stillReact = (hasPct && basePct >= 100 && fileNow.percentComplete < 100)
+      || (baseLeft === 0 && Number(fvNow.left) > 0);
+    if (!stillReact) return '预演后文件不再是「未完成」意图，不写';
     return statusChanged();
   }
   return '未知条目类型';
@@ -679,20 +763,28 @@ async function cmdApply() {
     table(['ID', '任务', '字段', '判定时禅道值', '写回后禅道值'], rows2);
   }
 
-  // ── 基线推进：整条任务所有条目都被接受且无报错的，记写后读回值
+  // ── 基线推进：只推进「本次被接受、写入成功、读回一致」的字段，其余字段保留原基线值。
+  // 旧写法整条任务用写后快照覆盖，没写过的字段也一起推进——同一任务的 X 若是「只有禅道改了」
+  // 或冲突，下次预演就会被判成「只有文件改了」，覆盖掉禅道里别人的改动。
   const P = paths();
   const stateData = fs.existsSync(P.stateFile) ? JSON.parse(fs.readFileSync(P.stateFile, 'utf8')) : null;
-  let baseUpdated = 0;
+  let baseTasksUpdated = 0;
+  let baseFieldsUpdated = 0;
   if (stateData && String(stateData.execution) === String(manifest.execution)) {
     for (const r of results) {
-      if (r.error || r.partial) continue;
-      const after = await getTask(r.id);
-      stateData.tasks[String(r.id)] = snapshot(after);
-      baseUpdated++;
+      // advance 里只有「写入成功且读回一致」的字段；失败的字段不在里面，基线保留原值
+      const cur = stateData.tasks[String(r.id)];
+      if (!cur) continue;
+      for (const [key, value] of (r.advance || [])) {
+        if (String(cur[key] ?? '') === String(value ?? '')) continue;
+        cur[key] = value;
+        baseFieldsUpdated++;
+      }
+      baseTasksUpdated++;
     }
     stateData.syncedAt = nowStr();
     fs.writeFileSync(P.stateFile, JSON.stringify(stateData, null, 2), 'utf8');
-    console.log(`\n[apply] 基线推进 ${baseUpdated} 条任务（${P.stateFile}）`);
+    console.log(`\n[apply] 基线推进：${baseTasksUpdated} 条任务里写入成功的 ${baseFieldsUpdated} 个字段（其余字段保留原基线值，${P.stateFile}）`);
   } else {
     console.log('\n[apply] 没有匹配的基线 state.json，本次不推进基线（下次 export 会重建）');
   }
@@ -712,38 +804,53 @@ async function cmdApply() {
 
 /**
  * 执行一条任务的所有已接受条目：先状态动作（start/finish/activate），再普通 PUT 字段。
- * checks 每项 {label, wrote, read, ok, note}。
+ * checks 每项 {label, wrote, read, ok, note}；advance 是「写入成功且读回一致」的字段→读回值，
+ * 供基线推进用（只推进这些字段，其余字段保留原基线值）。
  */
 async function executeTask(entries) {
   const id = String(entries[0].id);
   const name = entries[0].name;
   const checks = [];
+  const advance = new Map();
   const fieldEntries = entries.filter((e) => e.kind === 'field');
   const intent = entries.find((e) => e.kind !== 'field');
-  let partial = false;
+  const snap = (t, key) => snapshot(t)[key];
 
   try {
     let before = await getTask(id);
 
     if (intent?.kind === 'start') {
       const realStart = before.realStarted || `${intent.fileEstStarted || today()} 09:00:00`;
-      const startConsumed = Math.max(Number(before.consumed) || 0, Number(intent.fileConsumed) || 0);
-      const startLeft = Math.max(Number(intent.fileLeft) || 0, 0.01);
+      // 写入值用清单里预演时算好的，和预演表显示的一致
+      const startConsumed = Number(intent.plannedConsumed);
+      const startLeft = Number(intent.plannedLeft);
       const payload = { realStarted: realStart, consumed: startConsumed, left: startLeft };
       if (intent.fileAssignedTo && intent.fileAssignedTo !== before.assignedTo) payload.assignedTo = intent.fileAssignedTo;
       const r = await startTask(id, payload);
       if (!r.ok) {
-        return { id, name, checks: [{ label: '(start)', wrote: 'start', read: '—', ok: false, note: `start 失败：${JSON.stringify(r.body).slice(0, 200)}` }], error: 'start 失败' };
+        return { id, name, checks: [{ label: '(start)', wrote: 'start', read: '—', ok: false, note: `start 失败：${JSON.stringify(r.body).slice(0, 200)}` }], advance, error: 'start 失败' };
       }
       const after = await getTask(id);
-      checks.push({ label: '(start) 状态', wrote: 'doing', read: after.status, ok: after.status === 'doing' });
+      const statusOk = after.status === 'doing';
+      checks.push({ label: '(start) 状态', wrote: 'doing', read: after.status, ok: statusOk });
+      const cOk = approximateEqual(after.consumed, startConsumed);
+      checks.push({ label: '(start) 已消耗(h)', wrote: String(startConsumed), read: after.consumed, ok: cOk, note: cOk ? '' : '读回不是预演的值' });
+      const lOk = approximateEqual(after.left, startLeft);
+      checks.push({ label: '(start) 预计剩余(h)', wrote: String(startLeft), read: after.left, ok: lOk, note: lOk ? '' : '读回不是预演的值' });
+      // 状态动作实际写入的字段推进到读回值；读回不一致的字段一律不推进
+      if (statusOk) advance.set('status', snap(after, 'status'));
+      advance.set('progress', snap(after, 'progress'));
+      advance.set('realStarted', snap(after, 'realStarted'));
+      if (cOk) advance.set('consumed', snap(after, 'consumed'));
+      if (lOk) advance.set('left', snap(after, 'left'));
+      if (payload.assignedTo && after.assignedTo === payload.assignedTo) advance.set('assignedTo', snap(after, 'assignedTo'));
       before = after;
     }
 
     if (intent?.kind === 'finish') {
-      const fileConsumed = Number(intent.fileConsumed) || 0;
-      const targetConsumed = Math.max(fileConsumed, Number(before.consumed) || 0, Number(intent.fileEstimate) || 0);
-      const currentConsumed = Math.max(0.01, Number((targetConsumed - (Number(before.consumed) || 0)).toFixed(2)));
+      // 写入值（目标已消耗、本次消耗）用清单里预演时算好的
+      const targetConsumed = Number(intent.plannedConsumed);
+      const currentConsumed = Number(intent.plannedCurrentConsumed);
       const finishedDate = `${before.deadline || intent.fileDeadline || today()} 17:00:00`;
       const payload = {
         currentConsumed,
@@ -753,28 +860,43 @@ async function executeTask(entries) {
       };
       const r = await finishTask(id, payload);
       if (!r.ok) {
-        return { id, name, checks: [{ label: '(finish)', wrote: 'finish', read: '—', ok: false, note: `finish 失败：${JSON.stringify(r.body).slice(0, 200)}` }], error: 'finish 失败' };
+        return { id, name, checks: [{ label: '(finish)', wrote: 'finish', read: '—', ok: false, note: `finish 失败：${JSON.stringify(r.body).slice(0, 200)}` }], advance, error: 'finish 失败' };
       }
       const after = await getTask(id);
-      checks.push({ label: '(finish) 状态', wrote: 'done', read: after.status, ok: after.status === 'done' });
-      checks.push({ label: '(finish) 预计剩余(h)', wrote: '0', read: after.left, ok: approximateEqual(after.left, 0) });
+      const statusOk = after.status === 'done';
+      checks.push({ label: '(finish) 状态', wrote: 'done', read: after.status, ok: statusOk });
+      const lOk = approximateEqual(after.left, 0);
+      checks.push({ label: '(finish) 预计剩余(h)', wrote: '0', read: after.left, ok: lOk });
       const cOk = approximateEqual(after.consumed, targetConsumed);
-      checks.push({ label: '(finish) 已消耗(h)', wrote: targetConsumed, read: after.consumed, ok: cOk, note: cOk ? '' : '禅道不允许消耗下降，已按不低于现值处理' });
+      checks.push({ label: '(finish) 已消耗(h)', wrote: String(targetConsumed), read: after.consumed, ok: cOk, note: cOk ? '' : '禅道不允许消耗下降，已按不低于现值处理' });
+      if (statusOk) advance.set('status', snap(after, 'status'));
+      advance.set('progress', snap(after, 'progress'));
+      advance.set('realStarted', snap(after, 'realStarted'));
+      advance.set('finishedDate', snap(after, 'finishedDate'));
+      if (cOk) advance.set('consumed', snap(after, 'consumed'));
+      if (lOk) advance.set('left', snap(after, 'left'));
       before = after;
     }
 
     if (intent?.kind === 'reactivate') {
-      const leftForActivate = Math.max(Number(intent.fileLeft) || Number(intent.fileEstimate) || 1, 0.01);
+      const leftForActivate = Number(intent.plannedLeft);
       const assignee = intent.fileAssignedTo || (before.assignedTo && before.assignedTo !== 'closed' ? before.assignedTo : '');
       const payload = { left: leftForActivate };
       if (assignee) payload.assignedTo = assignee;
       const r = await activateTask(id, payload);
       if (!r.ok) {
-        return { id, name, checks: [{ label: '(activate)', wrote: `left=${leftForActivate}`, read: '—', ok: false, note: `activate 失败：${JSON.stringify(r.body).slice(0, 160)}` }], error: 'activate 失败' };
+        return { id, name, checks: [{ label: '(activate)', wrote: `left=${leftForActivate}`, read: '—', ok: false, note: `activate 失败：${JSON.stringify(r.body).slice(0, 160)}` }], advance, error: 'activate 失败' };
       }
       const after = await getTask(id);
-      checks.push({ label: '(activate) 状态', wrote: 'doing', read: after.status, ok: after.status === 'doing' });
-      checks.push({ label: '(activate) 预计剩余(h)', wrote: leftForActivate, read: after.left, ok: approximateEqual(after.left, leftForActivate) });
+      const statusOk = after.status === 'doing';
+      checks.push({ label: '(activate) 状态', wrote: 'doing', read: after.status, ok: statusOk });
+      const lOk = approximateEqual(after.left, leftForActivate);
+      checks.push({ label: '(activate) 预计剩余(h)', wrote: String(leftForActivate), read: after.left, ok: lOk });
+      if (statusOk) advance.set('status', snap(after, 'status'));
+      advance.set('progress', snap(after, 'progress'));
+      advance.set('realStarted', snap(after, 'realStarted'));
+      if (lOk) advance.set('left', snap(after, 'left'));
+      if (payload.assignedTo && after.assignedTo === payload.assignedTo) advance.set('assignedTo', snap(after, 'assignedTo'));
       before = after;
     }
 
@@ -787,20 +909,21 @@ async function executeTask(entries) {
 
       const r = await putTask(id, put);
       if (!r.ok) {
-        return { id, name, partial: true, checks: [...checks, { label: '(PUT)', wrote: JSON.stringify(put), read: '—', ok: false, note: `PUT 失败：${JSON.stringify(r.body).slice(0, 200)}` }], error: 'PUT 失败' };
+        return { id, name, partial: true, checks: [...checks, { label: '(PUT)', wrote: JSON.stringify(put), read: '—', ok: false, note: `PUT 失败：${JSON.stringify(r.body).slice(0, 200)}` }], advance, error: 'PUT 失败' };
       }
       const after = await getTask(id);
       for (const e of fieldEntries) {
         const ok = equalByType(e.dtype, after[e.key], e.to);
         checks.push({ label: e.label, wrote: e.to, read: String(after[e.key] ?? ''), ok });
+        if (ok) advance.set(e.key, snap(after, e.key));
       }
       if (before.realStarted && !after.realStarted) checks.push({ label: '实际开始(realStarted)', wrote: before.realStarted, read: '被清空', ok: false, note: 'realStarted 被清空' });
       if (Number(before.pri) > 0 && Number(after.pri) === 0) checks.push({ label: '优先级(pri)', wrote: before.pri, read: after.pri, ok: false, note: 'pri 被重置为 0' });
     }
 
-    return { id, name, checks };
+    return { id, name, checks, advance };
   } catch (e) {
-    return { id, name, checks, error: String(e.message || e) };
+    return { id, name, checks, advance, error: String(e.message || e) };
   }
 }
 

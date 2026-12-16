@@ -4,8 +4,8 @@
  * 仓库里只有示例配置 config.example.json；每个人的真配置放在 config.json（不进版本库）。
  * 配置优先级：--config=<路径> > 环境变量 ZENTAO_SYNC_CONFIG > 本目录 config.json。
  *
- * 配置里没有 personal 信息：站点、账号都从 zentao CLI 的当前登录取（zentao token）。
- * 这里只放「允许动哪些项目」这类策略。
+ * 配置里没有 personal 信息：站点、账号在 login 时由同事本人在登录窗口输入，令牌存
+ * ~/.zentao-sync/auth.json；这里只放「允许动哪些项目」这类策略。
  */
 import fs from 'node:fs';
 import os from 'node:os';

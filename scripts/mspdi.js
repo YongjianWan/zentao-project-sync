@@ -57,6 +57,10 @@ function taskFromZentao(t, uid, parentUIDByZentaoID, level) {
   // Start/Finish 对应禅道的「预计开始/截止日期」（计划值），不用 realStarted：
   // 禅道里存在「实际开始晚于截止日」的任务（9050 等），照搬会让 MSPDI 非法（Finish < Start），
   // 而且文件字段与禅道字段要一一对应，写回才有意义。实际开始留在基线里，仅用于回填 realStarted。
+  //
+  // 截止日期只写 Finish（完成时间），不写 Deadline：同一个值写在两个元素里，人在 Project 里
+  // 拖甘特条改的是 Finish、填「截止日期」列改的是 Deadline，预演读哪个都会漏掉另一个；
+  // 只留 Finish，文件里一个字段对应禅道一个字段。
   const startDate = t.estStarted || (t.realStarted ? t.realStarted.slice(0, 10) : '');
   const finishDate = t.deadline || '';
   const startAt = startDate ? `${startDate}${DAY_START}` : '';
@@ -85,7 +89,6 @@ function taskFromZentao(t, uid, parentUIDByZentaoID, level) {
     summary: t.isParent === '1' || t.isParent === 1,
     milestone: false,
     critical: false,
-    deadline: finishAt,
     actualWork: consumedMin,
     remainingWork: leftMin,
     remainingDuration: Math.max(0, duration - Math.round((duration * pct) / 100)),
@@ -259,8 +262,8 @@ export function readMSPDI(xmlText) {
       name: t.name ?? '',
       originalName,
       start: (t.start || '').slice(0, 10),
+      // 禅道「截止日期」只对应完成时间 Finish；文件里若另有 Deadline 元素，工具不读（见 taskFromZentao 的注释）
       finish: (t.finish || '').slice(0, 10),
-      deadline: (t.deadline || '').slice(0, 10),
       durationMin: Number(t.duration) || 0,
       workMin: Number(t.work) || 0,
       percentComplete: clampPct(t.percentComplete),

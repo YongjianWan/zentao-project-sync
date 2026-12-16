@@ -109,11 +109,18 @@ export async function getExecution(executionID) {
   throw new Error(`读执行 ${executionID} 失败: ${r.text.slice(0, 300)}`);
 }
 
-/** 拉执行下全部任务（browseType=all 含已关闭）。一次 1000 条足够一般项目量。 */
+/** 拉执行下全部任务（browseType=all 含已关闭）。按 pager.pageTotal 翻页，任务超过 1000 条也不漏。 */
 export async function listTasks(executionID) {
-  const r = await request('GET', `/executions/${executionID}/tasks?browseType=all&recPerPage=1000`);
-  if (r.json?.tasks) return r.json.tasks;
-  throw new Error(`读任务列表失败: ${r.text.slice(0, 300)}`);
+  const perPage = 1000;
+  const all = [];
+  let pages = 1;
+  for (let page = 1; page <= pages; page++) {
+    const r = await request('GET', `/executions/${executionID}/tasks?browseType=all&recPerPage=${perPage}&pageID=${page}`);
+    if (!r.json?.tasks) throw new Error(`读任务列表失败: ${r.text.slice(0, 300)}`);
+    all.push(...r.json.tasks);
+    if (r.json.pager?.pageTotal) pages = r.json.pager.pageTotal;
+  }
+  return all;
 }
 
 export async function getTask(taskID) {
