@@ -1,191 +1,185 @@
 #!/usr/bin/env python3
+"""独立检查禅道同步器的 MSPDI 导出及 Project 另存结果。
+
+只读，使用标准库 ElementTree，不依赖生产代码。检查 XML、导出标识、任务树、
+工时、日期、资源和分配引用。通过表示这些检查成立，不能代替 Project 真机验证。
 """
-MSPDI XML 结构校验（独立实现）。
-
-只用 Python 标准库 ElementTree，不依赖 Node 侧的 dproject，用来交叉验证
-生成的 XML 是合法 MSPDI，而不是「只有我们自己写的解析器认得」。
-
-检查项：
-1. XML 良构（能解析）、根元素 Project、命名空间正确。
-2. 必需的 Project 头字段存在（Name/StartDate/FinishDate/MinutesPerDay/CalendarUID）。
-3. 每类对象 UID/ID 唯一、非空。
-4. Task 必有 UID/ID/Name/OutlineLevel；OutlineLevel 单调递增不超过 +1（层级不出坑）。
-5. 所有 parentUid（由 OutlineLevel 推出）必须对应文件中存在的前序任务。
-6. Assignment 的 TaskUID / ResourceUID 必须指向存在的 Task / Resource，且每条任务至多一条分配。
-7. 日期字段格式必须是 xsd:dateTime（YYYY-MM-DDTHH:MM:SS）或 date（YYYY-MM-DD）。
-8. Duration/Work 等时长字段必须是 ISO 8601 duration（PT..）。
-9. 每个 Task 的 ExtendedAttribute FieldID 必须在项目级 ExtendedAttributes 里声明过。
-10. 至少有一个任务带禅道任务 ID（Text1 / 188743731）。
-
-退出码：0 全过；1 有失败项。输出逐行 [PASS]/[FAIL]。
-"""
-import sys
 import re
+import sys
 import xml.etree.ElementTree as ET
+from datetime import datetime
+from pathlib import Path
 
 NS = '{http://schemas.microsoft.com/project}'
 ZENTAO_ID_FIELD = '188743731'
-DATE_TIME_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$')
-DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
-DURATION_RE = re.compile(r'^PT\d+H\d+M\d+(\.\d+)?S$')
+SYNC_ID_FIELD = '188743737'
+DATE_RE = re.compile(r'\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?')
+DURATION_RE = re.compile(r'P(?:\d+D|(?:\d+D)?T(?=\d)(?:\d+H)?(?:\d+M)?(?:\d+(?:\.\d+)?S)?)')
+UID_RE = re.compile(r'(?:0|[1-9][0-9]*)')
 
-errors = []
 
-
-def fail(msg):
-    errors.append(msg)
+class ProjectTree(ET.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        raise ValueError('不允许 DTD 或外部实体')
 
 
 def text(node, tag):
-    el = node.find(NS + tag)
-    return el.text if el is not None and el.text is not None else ''
+    return (node.findtext(NS + tag) or '').strip()
+
+
+def date(value):
+    if DATE_RE.fullmatch(value):
+        try:
+            return datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            pass
+    return None
 
 
 def check_file(path):
+    errors = []
+    fail = errors.append
     try:
-        tree = ET.parse(path)
-    except ET.ParseError as e:
-        print(f'[FAIL] XML 解析失败：{e}')
+        if Path(path).stat().st_size > 128 * 1024 * 1024:
+            raise ValueError('文件超过 128 MiB')
+        parser = ET.XMLParser(target=ProjectTree())
+        root = ET.parse(path, parser=parser).getroot()
+    except (ET.ParseError, ValueError, LookupError) as e:
+        print(f'[FAIL] XML 解析失败，{e}')
         return 1
-    root = tree.getroot()
+    except OSError:
+        print('[FAIL] 无法读取文件，请检查路径和读取权限')
+        return 1
     if root.tag != NS + 'Project':
-        fail(f'根元素是 {root.tag}，应为 {NS}Project')
-    start_date = text(root, 'StartDate')
-    finish_date = text(root, 'FinishDate')
-    minutes_per_day = text(root, 'MinutesPerDay')
-    if not text(root, 'Name'):
-        fail('Project/Name 为空')
-    if not DATE_TIME_RE.match(start_date):
-        fail(f'Project/StartDate "{start_date}" 不是 xsd:dateTime')
-    if not DATE_TIME_RE.match(finish_date):
-        fail(f'Project/FinishDate "{finish_date}" 不是 xsd:dateTime')
-    if minutes_per_day != '480':
-        fail(f'Project/MinutesPerDay = {minutes_per_day}，原型约定 480（8 小时）')
-    if text(root, 'CalendarUID') == '':
-        fail('Project/CalendarUID 缺失')
+        print('[FAIL] 根元素或命名空间不属于 MS Project')
+        return 1
+    for field in ('Name', 'CalendarUID'):
+        if not text(root, field):
+            fail(f'Project/{field} 为空')
+    for field in ('StartDate', 'FinishDate'):
+        value = text(root, field)
+        if value and not date(value):
+            fail(f'Project/{field} 日期无效')
+    if text(root, 'MinutesPerDay') != '480':
+        fail('本同步器的导出日历应为 480 分钟/天')
+    for group in ('Tasks', 'Resources', 'Assignments', 'ExtendedAttributes'):
+        if len(root.findall(NS + group)) != 1:
+            fail(f'Project 应有且仅有一个 {group} 节点')
 
-    # 项目级自定义字段定义
-    declared_fields = set()
-    ea_root = root.find(NS + 'ExtendedAttributes')
-    if ea_root is not None:
-        for ea in ea_root.findall(NS + 'ExtendedAttribute'):
-            declared_fields.add(text(ea, 'FieldID'))
-
+    declared = {text(e, 'FieldID') for e in root.findall(f'{NS}ExtendedAttributes/{NS}ExtendedAttribute')}
+    subject = text(root, 'Subject')
+    marker = 'zentao-sync:'
+    batch = subject[len(marker):] if subject.startswith(marker) else ''
     tasks = root.findall(f'{NS}Tasks/{NS}Task')
     resources = root.findall(f'{NS}Resources/{NS}Resource')
     assignments = root.findall(f'{NS}Assignments/{NS}Assignment')
-    if not tasks:
-        fail('没有 Task')
-    if len(tasks) < 2:
-        print(f'[WARN] 只有 {len(tasks)} 个 Task')
 
-    task_uids = {}
-    task_ids = set()
-    prev_level = 0
-    level_stack = []
-    id_task = {}
-    zentao_tagged = 0
-    for t in tasks:
-        uid = text(t, 'UID')
-        tid = text(t, 'ID')
-        name = text(t, 'Name')
-        level_raw = text(t, 'OutlineLevel')
-        if not uid or not tid:
-            fail(f'Task 缺少 UID/ID（Name={name!r}）')
+    def check_uid(node, kind, known, key='UID'):
+        uid = text(node, key)
+        if not UID_RE.fullmatch(uid):
+            fail(f'{kind} 的 {key} 缺失或无效')
+        elif uid in known:
+            fail(f'{kind} {key} {uid} 重复')
+        known.add(uid)
+        return uid
+
+    def check_duration(node, label):
+        for field in ('Duration', 'ManualDuration', 'Work', 'RemainingWork', 'ActualWork'):
+            raw = text(node, field)
+            if not raw or DURATION_RE.fullmatch(raw):
+                continue
+            # Project 16 的手动零工时里程碑有时另存为负的计算工期。
+            if (field == 'Duration' and re.fullmatch(r'PT-\d+H0M0S', raw)
+                    and text(node, 'Milestone') == '1' and text(node, 'Manual') == '1'
+                    and all(text(node, f) == 'PT0H0M0S' for f in
+                            ('ManualDuration', 'Work', 'ActualWork', 'RemainingWork'))):
+                continue
+            fail(f'{label} 的 {field} 无效')
+
+    uids, ids, tagged, task_links = set(), set(), set(), set()
+    previous = 0
+    for task in tasks:
+        uid = check_uid(task, 'Task', uids)
+        check_uid(task, 'Task', ids, 'ID')
+        if text(task, 'IsNull') in ('1', 'true'):
             continue
-        if uid in task_uids:
-            fail(f'Task UID {uid} 重复')
-        task_uids[uid] = t
-        if tid in task_ids:
-            fail(f'Task ID {tid} 重复')
-        task_ids.add(tid)
-        if not name:
-            fail(f'Task UID {uid} 名称为空')
+        label = f'Task UID {uid}'
+        if uid != '0' and not text(task, 'Name'):
+            fail(f'{label} 名称为空')
         try:
-            level = int(level_raw)
+            level = int(text(task, 'OutlineLevel'))
+            if not ((level == 0 and uid == '0') or (uid != '0' and 1 <= level <= min(128, previous + 1))):
+                fail(f'{label} 大纲层级无效，或缺少父任务')
+            previous = level
         except ValueError:
-            fail(f'Task UID {uid} OutlineLevel "{level_raw}" 不是整数')
-            continue
-        if level < 1:
-            fail(f'Task UID {uid} OutlineLevel {level} < 1')
-        if level > prev_level + 1:
-            fail(f'Task UID {uid} 从层级 {prev_level} 跳到 {level}（跳级）')
-        prev_level = level
-        while level_stack and level_stack[-1] >= level:
-            level_stack.pop()
-        id_task[uid] = t
-        # 前序同级/上级任务存在才合法
-        if level_stack:
-            pass
-        level_stack.append(level)
+            fail(f'{label} OutlineLevel 不是整数')
 
-        start = text(t, 'Start')
-        finish = text(t, 'Finish')
-        if start and not DATE_TIME_RE.match(start):
-            fail(f'Task UID {uid} Start "{start}" 不是 xsd:dateTime')
-        if finish and not DATE_TIME_RE.match(finish):
-            fail(f'Task UID {uid} Finish "{finish}" 不是 xsd:dateTime')
-        dur = text(t, 'Duration')
-        if dur and not DURATION_RE.match(dur):
-            fail(f'Task UID {uid} Duration "{dur}" 不是 ISO 8601 duration')
-        pct = text(t, 'PercentComplete')
-        if pct:
-            try:
-                v = int(pct)
-                if not (0 <= v <= 100):
-                    fail(f'Task UID {uid} PercentComplete {v} 越界')
-            except ValueError:
-                fail(f'Task UID {uid} PercentComplete "{pct}" 不是整数')
-        for ea in t.findall(NS + 'ExtendedAttribute'):
+        start, finish = text(task, 'Start'), text(task, 'Finish')
+        for field in ('Start', 'Finish', 'ActualStart', 'ActualFinish'):
+            value = text(task, field)
+            if value and not date(value):
+                fail(f'{label} 的 {field} 日期无效')
+        if start and finish and start[:10] > finish[:10]:
+            fail(f'{label} 完成早于开始')
+        check_duration(task, label)
+        for field in ('PercentComplete', 'PercentWorkComplete'):
+            raw = text(task, field)
+            if raw and not re.fullmatch(r'(?:[0-9]|[1-9][0-9]|100)', raw):
+                fail(f'{label} 的 {field} 无效')
+        attrs = {}
+        for ea in task.findall(NS + 'ExtendedAttribute'):
             fid = text(ea, 'FieldID')
-            if fid == ZENTAO_ID_FIELD:
-                zentao_tagged += 1
-            if fid not in declared_fields:
-                fail(f'Task UID {uid} 用了未声明的自定义字段 FieldID {fid}')
+            if fid not in declared:
+                fail(f'{label} 使用了未声明的自定义字段')
+            if fid in (ZENTAO_ID_FIELD, SYNC_ID_FIELD) and fid in attrs:
+                fail(f'{label} 的同步字段重复')
+            attrs[fid] = text(ea, 'Value')
+        z_id, sync_id = attrs.get(ZENTAO_ID_FIELD), attrs.get(SYNC_ID_FIELD)
+        if not z_id and not sync_id:
+            continue  # 项目摘要或 Project 本地行
+        if not z_id or not UID_RE.fullmatch(z_id) or z_id == '0' or z_id in tagged or uid == '0':
+            fail(f'{label} 的禅道任务 ID 无效或重复')
+        if not sync_id or (batch and batch != sync_id):
+            fail(f'{label} 的同步批次缺失或不一致')
+        batch = batch or sync_id
+        tagged.add(z_id)
+        task_links.add(uid)
 
-    if zentao_tagged == 0:
-        fail('没有任何任务带禅道任务 ID 自定义字段')
-
+    if not batch:
+        fail('找不到同步批次，空迭代需要保留同步主题')
     resource_uids = set()
-    for r in resources:
-        uid = text(r, 'UID')
-        if not uid:
-            fail('Resource 缺少 UID')
-            continue
-        if uid in resource_uids:
-            fail(f'Resource UID {uid} 重复')
-        resource_uids.add(uid)
-        if not text(r, 'Name'):
-            fail(f'Resource UID {uid} 为空名')
+    for resource in resources:
+        uid = check_uid(resource, 'Resource', resource_uids)
+        if uid != '0' and text(resource, 'IsNull') != '1' and not text(resource, 'Name'):
+            fail(f'Resource UID {uid} 名称为空')
 
-    seen_task_assignment = set()
-    for a in assignments:
-        tuid = text(a, 'TaskUID')
-        ruid = text(a, 'ResourceUID')
-        if tuid not in task_uids:
-            fail(f'Assignment TaskUID {tuid} 指向不存在的 Task')
-        if ruid not in resource_uids:
-            fail(f'Assignment ResourceUID {ruid} 指向不存在的 Resource')
-        if tuid in seen_task_assignment:
-            fail(f'Task UID {tuid} 有多条 Assignment（原型约定一人一任务）')
-        seen_task_assignment.add(tuid)
+    assignment_uids, assigned = set(), set()
+    for assignment in assignments:
+        uid = check_uid(assignment, 'Assignment', assignment_uids)
+        task = text(assignment, 'TaskUID')
+        resource = text(assignment, 'ResourceUID')
+        check_duration(assignment, f'Assignment UID {uid}')
+        if task not in uids:
+            fail(f'Assignment UID {uid} 缺少对应任务')
+        if resource in ('-65535', '0'):
+            continue  # Project 自动生成的未分配占位
+        if resource not in resource_uids:
+            fail(f'Assignment UID {uid} 缺少对应资源')
+        if task in task_links and task in assigned:
+            fail(f'Task UID {task} 同时分配多个资源')
+        assigned.add(task)
 
-    if not errors:
-        print(f'[PASS] {path}')
-        print(f'       良构；Task {len(tasks)}（带禅道 ID {zentao_tagged}），Resource {len(resources)}，Assignment {len(assignments)}')
-        return 0
-    print(f'[FAIL] {path}')
-    for e in errors:
-        print(f'       - {e}')
-    return 1
-
-
-def main():
-    if len(sys.argv) != 2:
-        print('用法: python -I check_mspdi.py <mspdi.xml>')
+    if errors:
+        print(f'[FAIL] 共 {len(errors)} 项异常，最多展示前 20 项')
+        for message in errors[:20]:
+            print(f'       - {message}')
         return 1
-    return check_file(sys.argv[1])
+    print(f'[PASS] 任务 {len(tasks)}，关联禅道 {len(tagged)}，资源 {len(resources)}，分配 {len(assignments)}')
+    return 0
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    if len(sys.argv) != 2:
+        print('用法 python -I check_mspdi.py <mspdi.xml>')
+        sys.exit(1)
+    sys.exit(check_file(sys.argv[1]))

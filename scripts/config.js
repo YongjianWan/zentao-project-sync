@@ -2,10 +2,9 @@
  * 配置加载。
  *
  * 仓库里只有示例配置 config.example.json；每个人的真配置放在 config.json（不进版本库）。
- * 配置优先级：--config=<路径> > 环境变量 ZENTAO_SYNC_CONFIG > 本目录 config.json。
+ * 配置优先级：--config=<路径> > 环境变量 ZENTAO_SYNC_CONFIG > 数据目录 config.json。
  *
- * 配置里没有 personal 信息：站点、账号在 login 时由同事本人在登录窗口输入，令牌存
- * ~/.zentao-sync/auth.json；这里只放「允许动哪些项目」这类策略。
+ * 登录信息默认来自数据目录下的 auth.json。显式选择 CLI 时，使用其当前登录态。
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -18,11 +17,25 @@ export const CONFIG_EXAMPLE = path.join(ROOT, 'config.example.json');
 
 /** `--name=x` / `--name x` 两种写法。 */
 export function cliArg(name, fallback) {
-  const eq = `--${name}=`;
-  const eqArg = process.argv.find((a) => a.startsWith(eq));
-  if (eqArg !== undefined) return eqArg.slice(eq.length);
-  const i = process.argv.indexOf(`--${name}`);
-  return i >= 0 && process.argv[i + 1] !== undefined ? process.argv[i + 1] : fallback;
+  const flag = `--${name}`;
+  let found;
+  for (let i = 1; i < process.argv.length; i++) {
+    const a = process.argv[i];
+    if (a !== flag && !a.startsWith(flag + '=')) continue;
+    if (found !== undefined) throw new Error(`${flag} 重复指定，请只保留一个值`);
+    found = a === flag ? process.argv[i + 1] : a.slice(flag.length + 1);
+    if (!found?.trim() || found.startsWith('--')) throw new Error(`${flag} 缺少参数值`);
+  }
+  return found ?? fallback;
+}
+
+/** 不让 true、1e3、负数及超过精度范围的数字成为项目或任务 ID。 */
+export function positiveID(value, label = 'ID') {
+  if (!['string', 'number'].includes(typeof value) || !/^[1-9]\d*$/.test(String(value))
+      || !Number.isSafeInteger(Number(value))) {
+    throw new Error(`${label} 必须是正整数`);
+  }
+  return String(value);
 }
 
 /**
@@ -37,15 +50,15 @@ export function expandPath(p) {
 }
 
 /**
- * 数据目录：state.json、out/（导出、改过的 XML、写回清单）都放这里。
+ * 数据目录保存登录信息、基线、运行记录、输出 XML 和预演清单。
  * 优先级：--data=<目录> > 环境变量 ZENTAO_SYNC_DATA > ~/.zentao-sync
  * 不放脚本目录里：skill 目录可能在版本库里，数据不该混进去。
  */
 export function dataDir() {
-  const explicit = cliArg('data', '') || process.env.ZENTAO_SYNC_DATA || '';
-  const dir = explicit ? path.resolve(expandPath(explicit)) : path.join(os.homedir(), '.zentao-sync');
-  if (dir.trim() === '') throw new Error('数据目录解析为空（--data / ZENTAO_SYNC_DATA 传了空值），停止');
-  return dir;
+  const explicit = cliArg('data', process.env.ZENTAO_SYNC_DATA);
+  if (explicit === undefined) return path.join(os.homedir(), '.zentao-sync');
+  if (!explicit.trim()) throw new Error('数据目录不能为空，请核对 --data 或 ZENTAO_SYNC_DATA');
+  return path.resolve(expandPath(explicit));
 }
 
 export function paths() {
@@ -54,11 +67,8 @@ export function paths() {
   return {
     data,
     out,
-    stateFile: path.join(data, 'state.json'),
+    authFile: path.join(data, 'auth.json'),
     configFile: path.join(data, 'config.json'),
-    planXml: path.join(out, 'plan.xml'),
-    planEditedXml: path.join(out, 'plan-edited.xml'),
-    demoTasksFile: path.join(out, 'demo-tasks.json'),
   };
 }
 
@@ -67,50 +77,36 @@ export function ensureConfigExample(dataPath) {
   const target = path.join(dataPath, 'config.example.json');
   if (fs.existsSync(target)) return target;
   fs.mkdirSync(dataPath, { recursive: true });
-  fs.copyFileSync(CONFIG_EXAMPLE, target);
+  fs.copyFileSync(CONFIG_EXAMPLE, target, fs.constants.COPYFILE_EXCL);
   return target;
-}
-
-/**
- * 演示脚本的总开关。没有 ZENTAO_SYNC_DEMO=1 就拒绝：
- * 演示会在禅道里新建任务、还会督着写回接口跑，不能被随手一条命令触发。
- */
-export function demoGate() {
-  if (process.env.ZENTAO_SYNC_DEMO !== '1') {
-    throw new Error('演示脚本默认关闭：它会在禅道里新建测试任务并执行写回。'
-      + '确认要在自己的测试迭代里跑，先设置环境变量 ZENTAO_SYNC_DEMO=1 再执行（完整命令见 README「演示」一节）。');
-  }
-  return true;
 }
 
 /**
  * 读配置。找不到配置就返回 null（调用方据此拒绝写回/导出）。
  * 查找顺序：--config=<路径> > 环境变量 ZENTAO_SYNC_CONFIG > <数据目录>/config.json
- * @returns {{configFile:string, allowedProjects:number[], defaultExecution:string, demoExecution:string, demo?:object}|null}
+ * @returns {{configFile:string, allowedProjects:number[], defaultExecution:string}|null}
  */
 export function loadConfig() {
-  const explicit = cliArg('config', '') || process.env.ZENTAO_SYNC_CONFIG || paths().configFile;
+  const explicit = cliArg('config', process.env.ZENTAO_SYNC_CONFIG ?? paths().configFile);
+  if (!explicit.trim()) throw new Error('配置路径不能为空，请核对 --config 或 ZENTAO_SYNC_CONFIG');
   const p = path.resolve(expandPath(explicit));
   if (!fs.existsSync(p)) return null;
   let raw;
   try {
-    raw = JSON.parse(fs.readFileSync(p, 'utf8'));
+    raw = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
   } catch (e) {
-    throw new Error(`配置文件 ${p} 不是合法 JSON：${e.message}`);
+    if (e instanceof SyntaxError) throw new Error(`配置文件 ${p} 不是合法 JSON，请检查引号、逗号和编码（UTF-8）`);
+    throw new Error(`配置文件 ${p} 读取失败，请检查文件路径和读取权限`);
   }
-  const allowedProjects = (raw.allowedProjects ?? []).map((v) => {
-    const n = Number(v);
-    if (!Number.isInteger(n) || n <= 0) throw new Error(`配置 allowedProjects 里有非法项目 ID：${JSON.stringify(v)}`);
-    return n;
-  });
+  if (!Array.isArray(raw?.allowedProjects)) throw new Error('配置 allowedProjects 必须是正整数数组');
+  const allowedProjects = [...new Set(raw.allowedProjects.map((v, i) => Number(positiveID(v, `allowedProjects[${i}]`))))];
   if (allowedProjects.length === 0) {
     throw new Error(`配置文件 ${p} 的 allowedProjects 为空。至少写一个允许同步的项目 ID（示例见 config.example.json）。`);
   }
   return {
     configFile: p,
     allowedProjects,
-    defaultExecution: String(raw.defaultExecution ?? '').trim(),
-    demoExecution: String(raw.demoExecution ?? '').trim(),
+    defaultExecution: raw.defaultExecution == null || raw.defaultExecution === '' ? '' : positiveID(raw.defaultExecution, 'defaultExecution'),
   };
 }
 
@@ -121,8 +117,7 @@ export function loadConfig() {
  * @param {string} what 正在做什么（导出/写回），拼进报错
  */
 export function assertAllowed(cfg, projectID, what) {
-  const id = Number(projectID);
-  if (!Number.isInteger(id) || id <= 0) throw new Error(`项目 ID 不合法：${JSON.stringify(projectID)}`);
+  const id = Number(positiveID(projectID, '项目 ID'));
   if (!cfg) {
     throw new Error(`没有配置文件（config.json / --config=… / ZENTAO_SYNC_CONFIG），拒绝${what}。先复制 config.example.json 成 config.json 并填 allowedProjects。`);
   }

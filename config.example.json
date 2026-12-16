@@ -1,9 +1,7 @@
 {
-  "_说明": "把本文件复制成 ~/.zentao-sync/config.json（config.json 不进版本库），改 allowedProjects 为你自己允许同步的项目 ID。站点地址与账号不写在这里——由 zentao-sync.exe login 的登录窗口输入，存在 ~/.zentao-sync/auth.json。",
-  "_allowedProjects": "允许同步的项目 ID 列表（必填）。把「你要同步的禅道项目 ID」逐个写进去；不在这个列表里的项目，导出/预演/写回一律拒绝。第一次用可以先填 1 个项目，确认没问题再放更多。项目 ID 在禅道项目页面地址里的数字。",
+  "_说明": "将此文件复制到数据目录并改名为 config.json。默认目录为 ~/.zentao-sync。不要在本文件填写登录信息或令牌。",
+  "_allowedProjects": "填写本人已确认可以同步的禅道项目 ID，格式为正整数数组。留空会拒绝同步。",
   "allowedProjects": [],
-  "_defaultExecution": "可省略 --exec 时默认用的迭代 ID（可选）。用 `zentao-sync.exe executions` 查，形如 \"123\"。",
-  "defaultExecution": "",
-  "_demoExecution": "演示脚本（ZENTAO_SYNC_DEMO=1）新建测试任务所用的迭代 ID（可选，演示用）。用一个允许项目下的测试迭代 ID，形如 \"456\"。",
-  "demoExecution": ""
+  "_defaultExecution": "可选。填写 executions 列出的一条迭代 ID 后，导出时可省略 --exec。",
+  "defaultExecution": ""
 }

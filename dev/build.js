@@ -1,83 +1,146 @@
 /**
- * 生成可交付的 skill 包。
- *
- * 同事只装这一个文件夹：SKILL.md、zentao-sync.exe、config.example.json、README.md。
- * exe 由 bun build --compile 从 scripts/cli.js 编出（Windows x64），里面包含运行环境
- * 和 scripts/ + vendor/dproject 的全部代码，同事电脑上什么都不用装。
- *
- * 流程：先编 exe → 拷进临时目录 → 用 Windows 自带 tar.exe 打 zip（正斜杠路径）→
- * 清理临时目录。exe 和 zip 都不进 git（dist/ 已在 .gitignore）。
- *
- * 用法：node dev/build.js
+ * node dev/build.js             Node 源码包 + Windows x64 独立程序及其 Skill 包
+ * node dev/build.js --node-only 仅 Node 源码包。无需安装 npm 依赖或外部归档工具。
+ * 可通过 BUN_EXE 指定已有的 Bun，不会自行安装或修改 PATH。
  */
-import fs from 'node:fs';
-import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { createHash, randomUUID } from 'node:crypto';
 import { ROOT } from '../scripts/config.js';
 
-const DIST_DIR = path.join(ROOT, 'dist');
-const EXE_NAME = 'zentao-sync.exe';
-const ZIP_NAME = 'zentao-project-sync.zip';
-// 发给同事的文件（其余一律不进包）
-const PACK_FILES = ['SKILL.md', 'README.md', 'config.example.json', 'CHANGELOG.md'];
-// 整目录进包（目录里的文件全带）
-const PACK_DIRS = ['references'];
+const dist = path.join(ROOT, 'dist');
+const exe = 'zentao-sync.exe';
+const shared = [
+  'SKILL.md', 'README.md', 'CHANGELOG.md', 'config.example.json',
+  'references/首次使用.md', 'references/字段与禅道限制.md', 'references/异常情况处理.md',
+  'vendor/dproject/LICENSE', 'vendor/dproject/NOTICE.md',
+];
+
+// 限定目录、扩展名和固定文档。工作区中的登录态、配置、个人 XML、清单及整个 dist 均不会递归打包。
+function sources(dir, pattern) {
+  return fs.readdirSync(path.join(ROOT, dir), { withFileTypes: true })
+    .filter(item => item.isFile() && pattern.test(item.name)).map(item => dir + '/' + item.name).sort();
+}
+
+function nodeFiles() {
+  return [
+    ...shared, 'package.json', 'dev/build.js', 'dev/demo.js', 'dev/benchmark.js',
+    'dev/check_mspdi.py', 'dev/project-roundtrip.ps1',
+    'vendor/dproject/dproject.js', 'vendor/dproject/package.json',
+    ...sources('scripts', /^[a-z0-9-]+\.js$/),
+    ...sources('test', /^[a-z0-9.-]+\.test\.js$/),
+    ...sources('vendor/dproject/src', /\.js$/),
+    ...sources('vendor/dproject/src/types', /\.js$/),
+  ];
+}
 
 function buildExe() {
-  fs.mkdirSync(DIST_DIR, { recursive: true });
-  const exePath = path.join(DIST_DIR, EXE_NAME);
-  if (fs.existsSync(exePath)) fs.rmSync(exePath);
-  execFileSync('bun', [
-    'build', '--compile',
-    '--target=bun-windows-x64',
-    `--outfile=${exePath}`,
-    path.join(ROOT, 'scripts', 'cli.js'),
-  ], { stdio: 'inherit', cwd: ROOT });
-  if (!fs.existsSync(exePath)) throw new Error('bun build 没有产出 exe，停止');
-  console.log(`[build] exe ${exePath}（${(fs.statSync(exePath).size / 1024 / 1024).toFixed(1)} MB）`);
-  return exePath;
-}
-
-function buildZip(exePath) {
-  const zipPath = path.join(DIST_DIR, ZIP_NAME);
-  if (fs.existsSync(zipPath)) fs.rmSync(zipPath);
-  // 每次新建临时目录
-  const tmpParent = path.join(DIST_DIR, `.zip-src-${Date.now()}`);
-  fs.mkdirSync(tmpParent, { recursive: true });
-
-  for (const f of PACK_FILES) {
-    const src = path.join(ROOT, f);
-    if (!fs.existsSync(src)) throw new Error(`${src} 不存在，停止`);
-    fs.copyFileSync(src, path.join(tmpParent, f));
-  }
-  for (const d of PACK_DIRS) {
-    const srcDir = path.join(ROOT, d);
-    if (!fs.existsSync(srcDir)) throw new Error(`${srcDir} 不存在，停止`);
-    const destDir = path.join(tmpParent, d);
-    fs.mkdirSync(destDir, { recursive: true });
-    for (const f of fs.readdirSync(srcDir)) {
-      const src = path.join(srcDir, f);
-      if (!fs.statSync(src).isFile()) throw new Error(`${src} 不是文件，references 下不放子目录，停止`);
-      fs.copyFileSync(src, path.join(destDir, f));
+  const localBun = path.join(dist, 'build-tools', 'node_modules', '@oven', 'bun-windows-x64', 'bin', 'bun.exe');
+  const bun = process.env.BUN_EXE || (fs.existsSync(localBun) ? localBun : 'bun');
+  const temp = path.join(dist, 'build-' + randomUUID() + '.exe');
+  const flags = ['--no-compile-autoload-dotenv', '--no-compile-autoload-bunfig'];
+  // Windows Bun 1.4.5 从中文路径复制自身到编译产物时报 ENOENT。
+  // 仅把同一份编译运行时暂存到独立临时目录，原工具路径和目标路径保持不变。
+  let staging;
+  try {
+    if (process.platform === 'win32' && process.arch === 'x64' && /[^\x00-\x7f]/.test(bun)) {
+      if (/[^\x00-\x7f]/.test(os.tmpdir())) throw new Error('请将 BUN_EXE 指向不含中文的 Bun 程序路径');
+      staging = fs.mkdtempSync(path.join(os.tmpdir(), 'zentao-build-'));
+      const runtime = path.join(staging, 'bun.exe');
+      fs.copyFileSync(bun, runtime, fs.constants.COPYFILE_EXCL);
+      flags.push('--compile-executable-path=' + runtime);
+    }
+    execFileSync(bun, [
+      'build', '--compile', '--target=bun-windows-x64', ...flags, '--outfile=' + temp, path.join(ROOT, 'scripts', 'cli.js'),
+    ], { cwd: ROOT, stdio: 'inherit', windowsHide: true });
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error('请用 BUN_EXE 指定 Bun，或运行 node dev/build.js --node-only');
+    throw error;
+  } finally {
+    if (staging) {
+      const runtime = path.join(staging, 'bun.exe');
+      if (fs.existsSync(runtime)) fs.unlinkSync(runtime);
+      fs.rmdirSync(staging);
     }
   }
-  fs.copyFileSync(exePath, path.join(tmpParent, EXE_NAME));
-
-  // Windows 自带 tar.exe（System32 下的 bsdtar）打包，路径用正斜杠（unzip 不再警告）。
-  // 不用 PATH 里的 tar：Git Bash 的 GNU tar 不认 -a，也不在 Windows 上默认存在。
-  // --options hdrcharset=UTF-8：zip 头写 UTF-8 标志位，中文文件名（references/ 下的文件）
-  // 在别的解压工具里也显示正常；不加时 bsdtar 把中文名按本地代码页写，换台机器打开是乱码。
-  const tarExe = process.env.SystemRoot
-    ? path.join(process.env.SystemRoot, 'System32', 'tar.exe')
-    : 'tar';
-  if (!fs.existsSync(tarExe) && tarExe !== 'tar') throw new Error(`找不到 ${tarExe}，停止`);
-  const memberPaths = [...PACK_FILES, ...PACK_DIRS, EXE_NAME].map((p) => p.split(path.sep).join('/'));
-  execFileSync(tarExe, ['--options', 'hdrcharset=UTF-8', '-a', '-c', '-f', zipPath, '-C', tmpParent, ...memberPaths], { stdio: 'inherit' });
-  fs.rmSync(tmpParent, { recursive: true, force: true });
-  if (!fs.existsSync(zipPath)) throw new Error('tar 没有产出 zip，停止');
-  console.log(`[build] zip ${zipPath}（${(fs.statSync(zipPath).size / 1024 / 1024).toFixed(1)} MB）`);
-  return zipPath;
+  if (!fs.statSync(temp).size) throw new Error('Bun 未生成有效的可执行程序');
+  if (process.platform === 'win32' && process.arch === 'x64') {
+    const version = execFileSync(temp, ['--version'], {
+      cwd: ROOT, encoding: 'utf8', windowsHide: true, timeout: 15000,
+    }).trim();
+    const expected = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+    if (version !== expected) throw new Error('请检查独立程序的命令入口和 package.json 版本是否一致');
+  }
+  fs.renameSync(temp, path.join(dist, exe));
 }
 
-const exe = buildExe();
-buildZip(exe);
+// ZIP32。路径用正斜杠和 UTF-8，固定归档时间，兼容 Windows 资源管理器和跨平台解压工具。
+// Node 22 之前的 zlib 没有 crc32。保留同等算法供 Node 18/20 打包。
+function crc32(bytes) {
+  if (zlib.crc32) return zlib.crc32(bytes);
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildZip(name, entries) {
+  const blocks = [];
+  const directory = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const source = path.join(entry === exe ? dist : ROOT, entry);
+    if (!fs.lstatSync(source).isFile()) throw new Error('请检查打包所需文件 ' + entry);
+    const bytes = fs.readFileSync(source);
+    const data = zlib.deflateRawSync(bytes, { level: 6 });
+    const filename = Buffer.from(entry);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6); // UTF-8
+    local.writeUInt16LE(8, 8);      // DEFLATE
+    local.writeUInt16LE(0x21, 12);  // 1980-01-01
+    local.writeUInt32LE(crc32(bytes), 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(bytes.length, 22);
+    local.writeUInt16LE(filename.length, 26);
+    blocks.push(local, filename, data);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50);
+    central.writeUInt16LE(20, 4);
+    local.copy(central, 6, 4, 30);
+    central.writeUInt32LE(offset, 42);
+    directory.push(central, filename);
+    offset += local.length + filename.length + data.length;
+  }
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(directory.reduce((sum, part) => sum + part.length, 0), 12);
+  end.writeUInt32LE(offset, 16);
+  const zip = Buffer.concat([...blocks, ...directory, end]);
+  const target = path.join(dist, name);
+  const temp = target + '.' + randomUUID() + '.tmp';
+  fs.writeFileSync(temp, zip, { flag: 'wx' });
+  fs.renameSync(temp, target);
+  console.log(`[build] ${target}  ${entries.length} 项  SHA-256 ${createHash('sha256').update(zip).digest('hex')}`);
+}
+
+try {
+  if (process.argv.slice(2).some(flag => flag !== '--node-only')) throw new Error('用法 node dev/build.js [--node-only]');
+  fs.mkdirSync(dist, { recursive: true });
+  buildZip('zentao-project-sync-node.zip', nodeFiles());
+  if (!process.argv.includes('--node-only')) {
+    buildExe();
+    buildZip('zentao-project-sync.zip', [...shared, exe]);
+  }
+} catch (error) {
+  console.error('[build] ' + error.message);
+  process.exitCode = 1;
+}

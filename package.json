@@ -1,6 +1,6 @@
 {
   "name": "zentao-project-sync",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
   "description": "禅道 ↔ MS Project 排期双向同步（文件中转 MSPDI XML）",
   "type": "module",
@@ -13,7 +13,14 @@
     "verify": "node scripts/sync.js verify",
     "validate": "node scripts/sync.js validate",
     "demo": "node dev/demo.js",
-    "build": "node dev/build.js"
+    "build": "node dev/build.js",
+    "test": "node --test",
+    "benchmark": "node dev/benchmark.js",
+    "doctor": "node scripts/sync.js doctor",
+    "init": "node scripts/sync.js init"
   },
-  "dependencies": {}
+  "dependencies": {},
+  "engines": {
+    "node": ">=18"
+  }
 }

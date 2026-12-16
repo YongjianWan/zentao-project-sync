@@ -8,3 +8,20 @@ node_modules/
 # 本机杂项
 *.log
 tmp_*
+# 本地身份、同步状态和与项目相关的数据
+auth.json
+.zentao-sync/
+.env
+.env.*
+*.xml
+*.mpp
+*.jsonl
+*.tmp
+sync.lock*
+active/
+pending/
+plans/
+states/
+runs/
+plan-*.json
+__pycache__/
