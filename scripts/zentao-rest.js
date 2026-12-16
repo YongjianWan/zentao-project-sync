@@ -1,8 +1,10 @@
 /**
  * 禅道 REST v2 读写层。
  *
- * 认证来源：zentao CLI 管着登录态。每轮启动时调一次 `zentao token --format=json`，
- * 返回 {server, account, token}——站点和账号都从这里取，代码里不写死任何人的。
+ * 认证来源：用户主目录下的 .zentao-sync/auth.json，由 `zentao-sync.exe login`
+ * 写入 {server, account, token}——站点和账号都从这里取，代码里不写死任何人的。
+ * 开发便利：auth.json 不存在、且 PATH 里有 zentao CLI 时，回退用它已保存的登录态；
+ * 正式分发的包里没有这条路径，SKILL.md 也不提。
  *
  * 为什么绕开 CLI 直接走 REST：CLI 0.4.4 的 `task update` 只接受 name/type/assignedTo/
  * estStarted/deadline/pri/estimate/module/story/desc 十个字段，left/consumed/realStarted
@@ -20,15 +22,45 @@
  * 8. /activate 的 assignedTo 必填，省了报「指派给不能为空」。
  */
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+/** 没登录或登录失效时的统一提示（命令入口据此退出码非 0）。 */
+export const LOGIN_HINT = '还没登录或登录已过期，请运行 zentao-sync.exe login';
+
+/** 登录态文件位置：用户主目录\.zentao-sync\auth.json（密码不落盘）。 */
+export function authFile() {
+  return path.join(os.homedir(), '.zentao-sync', 'auth.json');
+}
 
 let auth = null;
 
+/** 读 auth.json；不存在或内容不完整返回 null。 */
+export function readAuthFile() {
+  const f = authFile();
+  if (!fs.existsSync(f)) return null;
+  let j;
+  try { j = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; }
+  if (!j || !j.token || !j.server) return null;
+  return {
+    server: String(j.server).replace(/\/+$/, ''),
+    account: String(j.account || ''),
+    token: String(j.token),
+  };
+}
+
 /**
- * 取 zentao CLI 的当前登录信息。CLI 不在 PATH 里时给出中文引导。
+ * 取当前登录信息：auth.json 优先；开发便利再回退 zentao CLI；都没有就提示去 login。
  * @returns {{server:string, account:string, token:string}}
  */
 export function authInfo() {
   if (auth) return auth;
+  const fromFile = readAuthFile();
+  if (fromFile) { auth = fromFile; return auth; }
+
+  // 开发便利：auth.json 不存在且 PATH 里有 zentao CLI 时，回退用它的登录态。
+  // 正式分发包里没装 CLI，走到这里会抛 ENOENT，转成统一的登录提示。
   let out;
   try {
     out = execFileSync('zentao', ['token', '--format=json'], {
@@ -36,16 +68,15 @@ export function authInfo() {
       env: { ...process.env, NO_COLOR: '1' },
       shell: process.platform === 'win32',
     });
-  } catch (e) {
-    throw new Error('调用 zentao CLI 失败：先确认已装 zentao-cli 并用 `zentao login --web` 登录（AI 不碰密码）。'
-      + `原始错误：${(e.stderr || e.message || '').toString().split('\n')[0]}`);
+  } catch {
+    // PATH 里没有 zentao CLI（正式分发时的正常情况）或它本身报错，都按未登录处理
+    throw new Error(LOGIN_HINT);
   }
   let j;
   try { j = JSON.parse(out); } catch {
-    throw new Error(`zentao token 输出不是 JSON：${out.slice(0, 200)}`);
+    throw new Error(`${LOGIN_HINT}（zentao CLI 的输出不是 JSON）`);
   }
-  if (!j.token) throw new Error(`zentao token 未返回 token（先 \`zentao login --web\`）：${out.slice(0, 200)}`);
-  if (!j.server) throw new Error('zentao token 没返回 server 地址，无法确定禅道站点');
+  if (!j.token || !j.server) throw new Error(LOGIN_HINT);
   auth = { server: String(j.server).replace(/\/+$/, ''), account: String(j.account || ''), token: String(j.token) };
   return auth;
 }
@@ -67,6 +98,7 @@ async function request(method, path, body) {
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch { /* 非 JSON 响应 */ }
+  if (res.status === 401) throw new Error(LOGIN_HINT);
   return { status: res.status, json, text };
 }
 

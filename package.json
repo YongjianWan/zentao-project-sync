@@ -5,6 +5,7 @@
   "description": "禅道 ↔ MS Project 排期双向同步（文件中转 MSPDI XML）",
   "type": "module",
   "scripts": {
+    "login": "node scripts/sync.js login",
     "executions": "node scripts/sync.js executions",
     "export": "node scripts/sync.js export",
     "plan": "node scripts/sync.js plan",

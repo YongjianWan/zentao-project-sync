@@ -1,12 +1,12 @@
 /**
  * 生成可交付的 skill 包。
  *
- * 仓库根目录本身就是 skill 目录（SKILL.md + README.md + scripts/ + vendor/ + 示例配置），
- * 本脚本把它整个拷到临时目录（剔除 dev/、dist/、node_modules/ 和本地数据），
- * 再打成 dist/zentao-project-sync.zip。同事解压后直接把 zentao-project-sync 文件夹
- * 复制进 AI 助手的 skill 目录即可。
+ * 同事只装这一个文件夹：SKILL.md、zentao-sync.exe、config.example.json、README.md。
+ * exe 由 bun build --compile 从 scripts/cli.js 编出（Windows x64），里面包含运行环境
+ * 和 scripts/ + vendor/dproject 的全部代码，同事电脑上什么都不用装。
  *
- * 只有 SKILL.md、README.md 是随仓库根手写的；scripts/ 下的代码无需再同步第二份。
+ * 流程：先编 exe → 拷进临时目录 → 用 Windows 自带 tar.exe 打 zip（正斜杠路径）→
+ * 清理临时目录。exe 和 zip 都不进 git（dist/ 已在 .gitignore）。
  *
  * 用法：node dev/build.js
  */
@@ -16,37 +16,52 @@ import { execFileSync } from 'node:child_process';
 import { ROOT } from '../scripts/config.js';
 
 const DIST_DIR = path.join(ROOT, 'dist');
+const EXE_NAME = 'zentao-sync.exe';
 const ZIP_NAME = 'zentao-project-sync.zip';
-// 不进试用包的东西：开发自测、构建产物、依赖目录、本地数据/配置/日志
-const EXCLUDE_DIRS = new Set(['.git', 'dev', 'dist', 'node_modules', 'out']);
-const EXCLUDE_FILES = new Set(['state.json', 'config.json']);
-const EXCLUDE_RE = [/\.log$/i, /^tmp_/];
+// 发给同事的文件（其余一律不进包）
+const PACK_FILES = ['SKILL.md', 'README.md', 'config.example.json'];
 
-function copyTree(src, dst) {
-  fs.mkdirSync(dst, { recursive: true });
-  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (entry.isDirectory()) {
-      if (EXCLUDE_DIRS.has(entry.name)) continue;
-      copyTree(path.join(src, entry.name), path.join(dst, entry.name));
-    } else if (entry.isFile()) {
-      if (EXCLUDE_FILES.has(entry.name) || EXCLUDE_RE.some((re) => re.test(entry.name))) continue;
-      fs.copyFileSync(path.join(src, entry.name), path.join(dst, entry.name));
-    }
-  }
+function buildExe() {
+  fs.mkdirSync(DIST_DIR, { recursive: true });
+  const exePath = path.join(DIST_DIR, EXE_NAME);
+  if (fs.existsSync(exePath)) fs.rmSync(exePath);
+  execFileSync('bun', [
+    'build', '--compile',
+    '--target=bun-windows-x64',
+    `--outfile=${exePath}`,
+    path.join(ROOT, 'scripts', 'cli.js'),
+  ], { stdio: 'inherit', cwd: ROOT });
+  if (!fs.existsSync(exePath)) throw new Error('bun build 没有产出 exe，停止');
+  console.log(`[build] exe ${exePath}（${(fs.statSync(exePath).size / 1024 / 1024).toFixed(1)} MB）`);
+  return exePath;
 }
 
-function buildZip() {
-  fs.mkdirSync(DIST_DIR, { recursive: true });
+function buildZip(exePath) {
   const zipPath = path.join(DIST_DIR, ZIP_NAME);
   if (fs.existsSync(zipPath)) fs.rmSync(zipPath);
+  // 每次新建临时目录
   const tmpParent = path.join(DIST_DIR, `.zip-src-${Date.now()}`);
-  copyTree(ROOT, path.join(tmpParent, 'zentao-project-sync'));
-  const src = path.join(tmpParent, 'zentao-project-sync').replace(/'/g, "''");
-  const dst = zipPath.replace(/'/g, "''");
-  execFileSync('powershell', ['-NoProfile', '-Command', `Compress-Archive -Path '${src}' -DestinationPath '${dst}' -Force`], { stdio: 'inherit' });
+  fs.mkdirSync(tmpParent, { recursive: true });
+
+  for (const f of PACK_FILES) {
+    const src = path.join(ROOT, f);
+    if (!fs.existsSync(src)) throw new Error(`${src} 不存在，停止`);
+    fs.copyFileSync(src, path.join(tmpParent, f));
+  }
+  fs.copyFileSync(exePath, path.join(tmpParent, EXE_NAME));
+
+  // Windows 自带 tar.exe（System32 下的 bsdtar）打包，路径用正斜杠（unzip 不再警告）。
+  // 不用 PATH 里的 tar：Git Bash 的 GNU tar 不认 -a，也不在 Windows 上默认存在。
+  const tarExe = process.env.SystemRoot
+    ? path.join(process.env.SystemRoot, 'System32', 'tar.exe')
+    : 'tar';
+  if (!fs.existsSync(tarExe) && tarExe !== 'tar') throw new Error(`找不到 ${tarExe}，停止`);
+  execFileSync(tarExe, ['-a', '-c', '-f', zipPath, '-C', tmpParent, ...PACK_FILES, EXE_NAME], { stdio: 'inherit' });
   fs.rmSync(tmpParent, { recursive: true, force: true });
-  console.log(`[build] 打包 ${zipPath}（${(fs.statSync(zipPath).size / 1024).toFixed(1)} KB）`);
+  if (!fs.existsSync(zipPath)) throw new Error('tar 没有产出 zip，停止');
+  console.log(`[build] zip ${zipPath}（${(fs.statSync(zipPath).size / 1024 / 1024).toFixed(1)} MB）`);
   return zipPath;
 }
 
-buildZip();
+const exe = buildExe();
+buildZip(exe);

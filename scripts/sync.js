@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import DProject from '../vendor/dproject/dproject.js';
 
 import {
@@ -30,6 +31,7 @@ import {
 } from './zentao-rest.js';
 import { buildMSPDI, readMSPDI, minutesToHours } from './mspdi.js';
 import { loadConfig, assertAllowed, ROOT, paths, cliArg as arg, expandPath } from './config.js';
+import { runLogin, loginPrompt } from './login.js';
 
 const ZENTAO_ID_FIELD = '188743731';
 const ZENTAO_NAME_FIELD = '188743732';
@@ -100,7 +102,7 @@ function configOrDie(what) {
 /** 读执行 → 校验项目在允许清单里。所有对禅道的读写命令都从这过。 */
 async function loadAllowedExecution(cfg, executionID, what) {
   if (!executionID) {
-    throw new Error('没有指定迭代（--exec=<迭代ID>）。先用 `node scripts/sync.js executions` 列出允许项目下的迭代。');
+    throw new Error('没有指定迭代（--exec=<迭代ID>）。先用 `zentao-sync.exe executions` 列出允许项目下的迭代。');
   }
   const execution = await getExecution(executionID);
   const project = Number(execution.project);
@@ -521,7 +523,7 @@ async function cmdPlan(xmlPath, { writeManifest }) {
   console.log(`\n[plan] 写回清单：${manifestPath}`);
   console.log(`[plan] 清单里 ${entries.length} 条可写条目、${skipped.length} 条跳过。`);
   console.log('[plan] 本步骤没有写禅道。确认清单内容（预演给人看）后执行：');
-  console.log(`         node scripts/sync.js apply --plan=${path.relative(process.cwd(), manifestPath)}`);
+  console.log(`         zentao-sync.exe apply --plan=${path.relative(process.cwd(), manifestPath)}`);
   return 0;
 }
 
@@ -578,7 +580,7 @@ async function cmdApply() {
   const planPath = expandPath(arg('plan', ''));
   if (!planPath) {
     throw new Error('拒绝写回：没有指定清单。正式写回只认「先前预演产出的那份清单」。'
-      + '先跑 `node scripts/sync.js plan --file=<在 Project 里改完的文件>`，给人看过清单，再 `node scripts/sync.js apply --plan=<清单文件>`。');
+      + '先跑 `zentao-sync.exe plan --file=<在 Project 里改完的文件>`，给人看过清单，再 `zentao-sync.exe apply --plan=<清单文件>`。');
   }
   if (!fs.existsSync(planPath)) throw new Error(`清单文件 ${planPath} 不存在`);
   const manifest = JSON.parse(fs.readFileSync(planPath, 'utf8'));
@@ -855,28 +857,59 @@ async function cmdValidate() {
 
 // ───────────────────────── main ─────────────────────────
 
-async function main() {
-  const cmd = process.argv[2];
+/**
+ * 命令入口。self 是「exe 自身 + 用户名参数」这种自重启命令的前缀（给 login 开窗口用）；
+ * 直接 `node scripts/sync.js` 跑时为空。
+ */
+export async function main(argv, { self = [] } = {}) {
+  const cmd = argv[2];
   switch (cmd) {
+    case 'login': return runLogin({ self });
+    case '__login-prompt': return loginPrompt(arg('result', ''));
     case 'executions': return cmdExecutions();
     case 'export': return cmdExport();
     case 'plan': return cmdPlan(path.resolve(expandPath(arg('file', paths().planEditedXml))), { writeManifest: true });
     case 'verify': return cmdPlan(path.resolve(expandPath(arg('file', paths().planEditedXml))), { writeManifest: false });
     case 'apply': return cmdApply();
     case 'validate': return cmdValidate();
+    case '--help':
+    case 'help':
+      printUsage();
+      return 0;
     default:
-      console.log('用法: node scripts/sync.js <executions|export|plan|apply|verify|validate>');
-      console.log('  executions                         列出允许项目下的迭代');
-      console.log('  export   --exec=<迭代ID> [--out=out/plan.xml]');
-      console.log('  plan     --file=<改过的XML> [--manifest=out/plan-时间.json]   （预演，产出写回清单）');
-      console.log('  apply    --plan=<清单文件>                                    （只执行清单，逐条复核）');
-      console.log('  verify   --file=<改过的XML>                                   （只核对，不写）');
-      console.log('  validate [--file=<XML>]                       （文件在 dev/ 时才有第二套 Python 校验）');
+      printUsage();
       return 1;
   }
 }
 
-main().then((code) => process.exit(code ?? 0)).catch((e) => {
-  console.error(`[sync] 失败：${e.message || e}`);
-  process.exit(1);
-});
+function printUsage() {
+  console.log('用法: zentao-sync.exe <login|executions|export|plan|apply|verify|validate>');
+  console.log('  login                              在独立窗口里输入禅道账号密码登录（保存到 ~/.zentao-sync/auth.json）');
+  console.log('  executions                         列出允许项目下的迭代');
+  console.log('  export   --exec=<迭代ID> [--out=out/plan.xml]');
+  console.log('  plan     --file=<改过的XML> [--manifest=out/plan-时间.json]   （预演，产出写回清单）');
+  console.log('  apply    --plan=<清单文件>                                    （只执行清单，逐条复核）');
+  console.log('  verify   --file=<改过的XML>                                   （只核对，不写）');
+  console.log('  validate [--file=<XML>]                       （文件在 dev/ 时才有第二套 Python 校验）');
+  console.log('  --help                                       显示这段用法');
+}
+
+// `node scripts/sync.js` 直接运行时自己跑；exe 的入口是 scripts/cli.js。
+// 判据：argv[1] 的真实路径就是本文件。bun 编译后 argv[1] 是 B:/~BUN/... 虚拟路径，
+// realpath 解析失败（不会等于本文件）；`node scripts/cli.js` 时 argv[1] 是 cli.js，也不等。
+const invoked = process.argv[1];
+const isEntry = Boolean(invoked) && (() => {
+  try {
+    return fs.realpathSync(invoked) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+if (isEntry) {
+  // login 要另开窗口，自重启前缀是「node + 本脚本」；exe 的前缀在 cli.js 里给
+  main(process.argv, { self: [process.execPath, fileURLToPath(import.meta.url)] })
+    .then((code) => process.exit(code ?? 0)).catch((e) => {
+      console.error(`[sync] 失败：${e.message || e}`);
+      process.exit(1);
+    });
+}

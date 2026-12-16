@@ -12,21 +12,20 @@
 1. 把整个文件夹复制到 AI 助手的 skill 目录，文件夹名保持 `zentao-project-sync`：
    - Claude Code：`C:\Users\<用户名>\.claude\skills\zentao-project-sync`
    - DSH：`C:\Users\<用户名>\.agents\skills\zentao-project-sync`
-2. 重开 AI 助手，说一句「把禅道导出到 Project」。第一次使用时，AI 会检查电脑上有没有 Node.js 和禅道命令行工具，没有的会带着安装，再请你用自己的禅道账号登录。
+2. 重开 AI 助手，说一句「把禅道导出到 Project」。第一次使用时，AI 会让你运行 `zentao-sync.exe login`，在弹出的窗口里输自己的禅道账号和密码。
 
-需要的软件：Node.js 18 或以上、禅道命令行工具 zentao-cli、MS Project 桌面版。
+需要的软件：MS Project 桌面版。除此之外不用装任何东西。
 
 ## 目录
 
 | 路径 | 内容 |
 |---|---|
 | `SKILL.md` | AI 照着执行的步骤 |
-| `scripts/` | 同步脚本，入口是 `scripts/sync.js` |
-| `vendor/dproject/` | 读写 Project XML 文件的第三方库，随包附带，不用另外安装 |
+| `zentao-sync.exe` | 同步工具本体，所有命令都从这里跑 |
 | `config.example.json` | 配置示例，第一次使用时复制到 `.zentao-sync/config.json` |
-| `dev/` | 开发自测用的演示脚本，日常使用用不到，试用包里不带 |
 
 ## 开发
 
-- 打试用包：`node dev/build.js`，生成 `dist/zentao-project-sync.zip`，不含 `dev/`。
+- 打包：`node dev/build.js`，先用 bun 编出 `dist/zentao-sync.exe`，再把 exe 和 SKILL.md、README.md、config.example.json 打成 `dist/zentao-project-sync.zip`。exe 和 zip 都不进 git。
+- exe 里的代码：`scripts/cli.js`（入口）、`scripts/sync.js`（各子命令）、`scripts/login.js`（登录窗口，调禅道 REST `POST /api.php/v1/tokens` 换令牌）、`vendor/dproject/`（读写 Project XML 的第三方库）。开发时也可以直接用 `node scripts/sync.js <子命令>` 跑同一套代码。
 - 跑完整演示：`ZENTAO_SYNC_DEMO=1 node dev/demo.js`。演示会在配置的 `demoExecution` 迭代里新建 2 条测试任务，跑完自动删除。

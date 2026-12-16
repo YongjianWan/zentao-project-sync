@@ -14,36 +14,34 @@ description: 在禅道和 MS Project 之间同步排期。用户说「把禅道�
 
 下面的命令都在本 skill 目录里运行。工具的配置和文件都放在用户主目录下的 `.zentao-sync` 文件夹（Windows 上是 `C:\Users\<用户名>\.zentao-sync`）。
 
-## 第一次使用：检查环境
-
-依次运行三条命令，哪条失败就按表里的办法处理，处理完再往下走。
+## 第一次使用：登录禅道
 
 ```bash
-node --version
-zentao --version
-zentao token --format=json
+zentao-sync.exe login
 ```
 
-| 失败的命令 | 原因 | 处理 |
-|---|---|---|
-| `node --version` | 没装 Node.js，或版本低于 18 | 请同事到 https://nodejs.org/ 下载 LTS 版安装，装完重开终端 |
-| `zentao --version` | 没装禅道命令行工具 | 运行 `npm install -g zentao-cli`，装完重开终端 |
-| `zentao token --format=json` | 还没登录禅道 | 在后台运行 `zentao login --web`，请同事在弹出的网页里用自己的禅道账号登录，登录完再重试 |
+运行后会另开一个独立的命令行窗口。请同事在那个窗口里输入：
 
-第三条命令的输出里有登录令牌。只看命令成功与否，输出内容不要贴进对话，也不要写进文件。
+1. 禅道地址（上次登录过就显示上次的地址，直接回车沿用）；
+2. 自己的禅道账号；
+3. 密码（输入时不显示）。
+
+登录成功后窗口自动关闭，命令打印「登录成功：<账号>」。登录信息保存在 `.zentao-sync/auth.json`，密码不保存、不显示。登录失败时命令会打印失败原因，请同事重新运行 `zentao-sync.exe login`。
+
+本次登录一直有效。其他命令报「还没登录或登录已过期」时，重新运行 `zentao-sync.exe login`。
 
 ## 第一次使用：配置项目
 
 1. 把本目录的 `config.example.json` 复制到 `.zentao-sync/config.json`。
 2. 问同事这次要同步哪个禅道项目，把项目 ID 填进 `allowedProjects`。只填同事说的项目。工具只操作这个列表里的项目。
-3. 运行 `node scripts/sync.js executions`，列出这些项目下的迭代，请同事选一个迭代，记下迭代 ID。
+3. 运行 `zentao-sync.exe executions`，列出这些项目下的迭代，请同事选一个迭代，记下迭代 ID。
 
 ## 日常使用
 
 ### 第 1 步：导出
 
 ```bash
-node scripts/sync.js export --exec=<迭代ID>
+zentao-sync.exe export --exec=<迭代ID>
 ```
 
 导出的文件是 `.zentao-sync/out/plan.xml`。告诉同事：用 MS Project 打开这个文件，改排期，然后「另存为」XML 格式，放在同一个文件夹里（例如命名为 `plan-edited.xml`），改完告诉我。
@@ -51,7 +49,7 @@ node scripts/sync.js export --exec=<迭代ID>
 ### 第 2 步：预演
 
 ```bash
-node scripts/sync.js plan --file=<同事另存的 XML 路径>
+zentao-sync.exe plan --file=<同事另存的 XML 路径>
 ```
 
 这一步只读不写。命令会打印一张改动表，并生成一份写回清单 `.zentao-sync/out/plan-<时间>.json`。
@@ -69,7 +67,7 @@ node scripts/sync.js plan --file=<同事另存的 XML 路径>
 同事明确同意后才运行：
 
 ```bash
-node scripts/sync.js apply --plan=<第 2 步生成的清单路径>
+zentao-sync.exe apply --plan=<第 2 步生成的清单路径>
 ```
 
 工具写回前会再核对一遍：预演之后禅道或文件又变过的条目，工具不写，单独列出来。写完后工具从禅道读回每个字段，和清单比对。
@@ -102,15 +100,16 @@ node scripts/sync.js apply --plan=<第 2 步生成的清单路径>
 | 报错里出现 | 处理 |
 |---|---|
 | 没有配置文件 / 不在允许清单 | 按「配置项目」补上配置；项目要同事同意才加 |
-| 调用 zentao CLI 失败 / 没有 token | 登录过期，请同事重新运行 `zentao login --web` 登录 |
+| 还没登录或登录已过期 | 运行 `zentao-sync.exe login`，请同事在弹出的窗口里重新登录 |
 | 没有指定清单 | 先做第 2 步预演 |
 | 预演后…该字段已变 | 预演之后有人改过禅道或文件，重新做第 2 步 |
 | XML 里没有带禅道任务 ID 的任务 | 传错了文件，要用本工具导出的文件或在它基础上另存的文件 |
+| 禅道拒绝了登录 | 账号或密码不对，请同事重新运行 `zentao-sync.exe login` 再输一次 |
 | 结构校验：失败 | 文件损坏，请同事在 Project 里重新另存为 XML |
 
 ## 规矩
 
 - 只操作 `allowedProjects` 里的项目，不绕过本工具直接改禅道。
 - 同事明确同意之后才运行 `apply`。
-- 登录由同事自己在网页上完成，不向同事要密码，不显示令牌。
+- 登录由同事自己在弹出的窗口里完成，AI 不向同事要密码，不显示令牌。
 - `.zentao-sync` 文件夹里是同事自己的数据，不提交到任何代码仓库。
