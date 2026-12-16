@@ -96,6 +96,15 @@ button.primary .dots{opacity:.85}
 .mono{font-variant-numeric:tabular-nums}
 `;
 
+/**
+ * 页面里内嵌的 `<script type="application/json">` 数据块必须先转义 `<`：
+ * 值一旦含 `</script>`，浏览器会在 HTML 解析阶段提前结束数据块，后面的内容当成脚执行。
+ * 数据来自配置文件和禅道，不是可信任的常量。
+ */
+function bootJson(obj) {
+  return JSON.stringify(obj).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026');
+}
+
 function shell({ title, body, script = '', wide = false, cardId = 'card' }) {
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -161,7 +170,7 @@ ${brand()}
   <b>密码只在内存里用一次</b>，不落盘、不打印、不进日志；登录凭证只保存在你自己的电脑上。<br>
   <span id="countdown"></span>
 </div>
-<script type="application/json" id="boot">${JSON.stringify({ deadline, ttlMinutes })}</script>`;
+<script type="application/json" id="boot">${bootJson({ deadline, ttlMinutes })}</script>`;
 
   const script = `
 (function () {
@@ -271,7 +280,7 @@ ${brand()}
   保存后写入 <b>~/.zentao-sync/config.json</b>：<code>allowedProjects</code> 加上这个项目，<code>defaultExecution</code> 设为这个迭代。
   已有的其他项目不删。之后 <code>export</code> 不带 <code>--exec</code> 就用这个迭代。
 </div>
-<script type="application/json" id="boot">${JSON.stringify({ defaultExecution })}</script>`;
+<script type="application/json" id="boot">${bootJson({ defaultExecution })}</script>`;
 
   const script = `
 (function () {

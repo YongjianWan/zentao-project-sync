@@ -23,7 +23,7 @@ const NODE = process.execPath;
 
 function run(title, args, expectFail = false) {
   console.log(`\n${'='.repeat(70)}\n${title}\n${'='.repeat(70)}`);
-  const r = spawnSync(NODE, args, { encoding: 'utf8', stdio: 'inherit', env: process.env });
+  const r = spawnSync(NODE, args, { encoding: 'utf8', stdio: 'inherit', env: { ...process.env, ZENTAO_SYNC_NO_OPEN: '1' } });
   const code = r.status ?? 1;
   const pass = expectFail ? code !== 0 : code === 0;
   console.log(`\n↑ 退出码 ${code}${expectFail ? `（预期非 0，${pass ? '✓' : '✗'}）` : ''}`);
@@ -31,7 +31,7 @@ function run(title, args, expectFail = false) {
 }
 
 function runCapture(args) {
-  const r = spawnSync(NODE, args, { encoding: 'utf8', env: process.env });
+  const r = spawnSync(NODE, args, { encoding: 'utf8', env: { ...process.env, ZENTAO_SYNC_NO_OPEN: '1' } });
   process.stdout.write(r.stdout);
   if (r.stderr) process.stderr.write(r.stderr);
   return { code: r.status ?? 1, out: (r.stdout || '') + (r.stderr || '') };

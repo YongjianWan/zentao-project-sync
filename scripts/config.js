@@ -56,6 +56,16 @@ export function dataDir() {
   return dir;
 }
 
+/**
+ * 配置文件的真实位置：--config=<路径> > 环境变量 ZENTAO_SYNC_CONFIG > <数据目录>/config.json。
+ * loadConfig、login 的「上次选的迭代」、网页保存，三处必须用同一个解析，否则会出现
+ * 「写到 A、读的是 B」。
+ */
+export function resolveConfigPath() {
+  const explicit = cliArg('config', '') || process.env.ZENTAO_SYNC_CONFIG || paths().configFile;
+  return path.resolve(expandPath(explicit));
+}
+
 export function paths() {
   const data = dataDir();
   const out = path.join(data, 'out');
@@ -97,8 +107,7 @@ export function demoGate() {
  * @returns {{configFile:string, allowedProjects:number[], defaultExecution:string, demoExecution:string, demo?:object}|null}
  */
 export function loadConfig() {
-  const explicit = cliArg('config', '') || process.env.ZENTAO_SYNC_CONFIG || paths().configFile;
-  const p = path.resolve(expandPath(explicit));
+  const p = resolveConfigPath();
   if (!fs.existsSync(p)) return null;
   let raw;
   try {

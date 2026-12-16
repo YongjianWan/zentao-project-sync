@@ -95,8 +95,9 @@ function table(headers, rows) {
 function configOrDie(what) {
   const cfg = loadConfig();
   if (!cfg) {
-    throw new Error(`没有配置文件，拒绝${what}。每个人先把自己能动的项目写进自己的 config.json`
-      + `（把 config.example.json 复制成 config.json，填 allowedProjects；也可以用 --config=<路径> 或环境变量 ZENTAO_SYNC_CONFIG）。`);
+    throw new Error(`没有配置文件，拒绝${what}。先运行 zentao-sync.exe setup（或 login），在浏览器网页上选项目和迭代，保存时会写好配置；`
+      + `网页用不了时才手动把 config.example.json 复制成 config.json 并填 allowedProjects`
+      + `（也可以用 --config=<路径> 或环境变量 ZENTAO_SYNC_CONFIG 指向别的文件）。`);
   }
   return cfg;
 }
@@ -160,7 +161,7 @@ async function cmdExport() {
   // 用系统默认程序打开导出的 XML；--no-open 或 ZENTAO_SYNC_NO_OPEN=1 不打开
   if (cliFlag('no-open') || process.env.ZENTAO_SYNC_NO_OPEN === '1') {
     console.log(`[export] 已按 --no-open 不自动打开；用 MS Project 打开 ${outFile} 改排期。`);
-  } else if (openWithDefaultApp(outFile)) {
+  } else if (await openWithDefaultApp(outFile)) {
     console.log('[export] 已用默认程序打开导出的文件。');
     announceXmlProgram();
   } else {
@@ -425,7 +426,7 @@ function printDiffReport(diffs, unsupported, missingInFile) {
         let mark;
         if (f.verdict === 'project-changed') {
           if (f.key === 'consumed' && Number(f.file) < Number(f.zentao)) mark = '✗ 不支持：消耗只能增不能减·不写';
-          else if (f.key === 'left' && Number(f.file) <= 0 && !d.finishIntent) mark = '✗ 不支持：剩余不能为 0，要完成请把完成度改成 100';
+          else if (f.key === 'left' && Number(f.file) <= 0 && !d.finishIntent && !d.startIntent && !d.reactivateIntent) mark = '✗ 不支持：剩余不能为 0，要完成请把完成度改成 100';
           else if (d.finishIntent && (f.key === 'left' || f.key === 'consumed')) mark = '→ 并入「完成」动作';
           else if (d.startIntent && (f.key === 'left' || f.key === 'consumed')) mark = '→ 并入「开始」动作';
           else if (d.reactivateIntent && f.key === 'left') mark = '→ 并入「重新激活」动作';
@@ -564,6 +565,9 @@ function buildManifestEntries(diffs) {
 async function cmdPlan(xmlPath, { writeManifest }) {
   const P = paths();
   const cfg = configOrDie(writeManifest ? '预演' : '核对');
+  if (!xmlPath) {
+    throw new Error(`${writeManifest ? '预演' : '核对'}必须显式给 --file=<在 Project 里改完另存的 XML>（约定放在 ${P.planEditedXml}）`);
+  }
   if (!fs.existsSync(P.stateFile)) throw new Error(`${P.stateFile} 不存在，先跑 export（基线是判定「哪边改过」的依据）`);
   if (!fs.existsSync(xmlPath)) throw new Error(`${xmlPath} 不存在`);
   const stateData = JSON.parse(fs.readFileSync(P.stateFile, 'utf8'));
@@ -610,7 +614,7 @@ async function cmdPlan(xmlPath, { writeManifest }) {
     console.log(`[plan] 预演报告：${reportPath}`);
     if (cliFlag('no-open') || process.env.ZENTAO_SYNC_NO_OPEN === '1') {
       console.log('[plan] 已按 --no-open 不自动打开；要看报告，用浏览器打开上面这个文件。');
-    } else if (openWithDefaultApp(reportPath)) {
+    } else if (await openWithDefaultApp(reportPath)) {
       console.log('[plan] 已用默认浏览器打开预演报告。');
     } else {
       console.log('[plan] 没能自动打开浏览器，请用浏览器打开上面这个文件。');
@@ -655,7 +659,10 @@ function collectUnsynced(diffs, unsupported) {
       if (f.verdict !== 'project-changed') continue;
       if (f.key === 'consumed' && Number(f.file) < Number(f.zentao)) {
         out.push({ id: d.id, name: d.name, item: f.label, reason: '已消耗只能增不能减，不写' });
-      } else if (f.key === 'left' && Number(f.file) <= 0 && !d.finishIntent) {
+      } else if (f.key === 'left' && Number(f.file) <= 0 && !d.finishIntent
+        && !d.startIntent && !d.reactivateIntent) {
+        // 剩余=0 但构成开始/重新激活的子集时，这个字段由状态动作按计划值写入，
+        // 不能同时列进「同步不了」。
         out.push({ id: d.id, name: d.name, item: f.label, reason: '进行中任务剩余不能为 0，要完成请把完成度改成 100' });
       }
     }
@@ -1073,8 +1080,18 @@ export async function main(argv) {
     case 'setup': return runLogin({ alreadyLoggedIn: true });
     case 'executions': return cmdExecutions();
     case 'export': return cmdExport();
-    case 'plan': return cmdPlan(path.resolve(expandPath(arg('file', paths().planEditedXml))), { writeManifest: true });
-    case 'verify': return cmdPlan(path.resolve(expandPath(arg('file', paths().planEditedXml))), { writeManifest: false });
+    // --file 必须显式给（文档和用例都按这个写）：默默去读 plan-edited.xml，
+    // 容易拿一份过期的文件算出假差异。空值时不能先 path.resolve——
+    // resolve('') 是当前目录，existsSync 对目录返回真，会拿目录当文件读。
+    case 'plan':
+    case 'verify': {
+      const f = expandPath(arg('file', ''));
+      if (!f) {
+        throw new Error(`${cmd === 'plan' ? '预演' : '核对'}必须显式给 --file=<在 Project 里改完另存的 XML>`
+          + `（约定放在 ${paths().planEditedXml}）：不带 --file 时不会自己去读某个文件，免得拿过期文件算出假差异。`);
+      }
+      return cmdPlan(path.resolve(f), { writeManifest: cmd === 'plan' });
+    }
     case 'apply': return cmdApply();
     case 'validate': return cmdValidate();
     case '--help':

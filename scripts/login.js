@@ -23,7 +23,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { authFile, readAuthFile, authInfo, resetAuthCache, listMyProjects, listProjectExecutions } from './zentao-rest.js';
-import { paths, expandPath, cliArg } from './config.js';
+import { resolveConfigPath } from './config.js';
 import {
   newSecret, startLocalServer, sendHtml, sendJson, readJsonBody,
   openUrlInBrowser, defaultXmlProgram, isProjectProgram,
@@ -81,7 +81,7 @@ function currentAuth() {
  */
 function lastSetup() {
   try {
-    const j = JSON.parse(fs.readFileSync(paths().configFile, 'utf8'));
+    const j = JSON.parse(fs.readFileSync(resolveConfigPath(), 'utf8'));
     return {
       execution: String(j.defaultExecution || '').trim(),
       projects: (j.allowedProjects ?? []).map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0),
@@ -143,25 +143,49 @@ function saveAuth(server, account, token) {
 
 /**
  * 保存项目/迭代选择：allowedProjects 追加、defaultExecution 覆盖，其他键原样保留。
+ *
+ * 三条保护：
+ * - 已有一份配置就逐项校验 allowedProjects，有非法值（字符串、NaN、0、负数）就拒绝保存，
+ *   不当成 null 写回去把别人手写的配置弄坏。
+ * - 顶层不是对象（数组、标量）时拒绝保存，不静默清空。
+ * - 先写临时文件再改名，写到一半被杀不会留下截断的 JSON。
+ *
  * @returns {{ok:boolean, added?:boolean, configFile?:string, error?:string}}
  */
 function saveSelection(projectID, executionID) {
-  const configFile = path.resolve(expandPath(cliArg('config', '') || process.env.ZENTAO_SYNC_CONFIG || paths().configFile));
+  const configFile = resolveConfigPath();
   let raw = {};
   if (fs.existsSync(configFile)) {
+    let text;
     try {
-      raw = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+      text = fs.readFileSync(configFile, 'utf8');
+      raw = JSON.parse(text);
     } catch (e) {
       return { ok: false, error: `配置文件 ${configFile} 不是合法 JSON（${e.message}），先改好它再保存` };
     }
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) raw = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ok: false, error: `配置文件 ${configFile} 的内容不是 JSON 对象，先改好它再保存` };
+    }
   }
-  const before = (raw.allowedProjects ?? []).map((v) => Number(v));
+  const listed = raw.allowedProjects ?? [];
+  if (!Array.isArray(listed)) {
+    return { ok: false, error: `配置文件 ${configFile} 的 allowedProjects 不是数组，先改好它再保存` };
+  }
+  const before = [];
+  for (const v of listed) {
+    const n = Number(v);
+    if (!Number.isInteger(n) || n <= 0) {
+      return { ok: false, error: `配置文件 ${configFile} 的 allowedProjects 里有非法项目 ID（${JSON.stringify(v)}），先改好它再保存` };
+    }
+    before.push(n);
+  }
   const after = before.includes(projectID) ? before.slice() : [...before, projectID];
   raw.allowedProjects = after;
   raw.defaultExecution = String(executionID);
   fs.mkdirSync(path.dirname(configFile), { recursive: true });
-  fs.writeFileSync(configFile, JSON.stringify(raw, null, 2), 'utf8');
+  const tmp = `${configFile}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(raw, null, 2), 'utf8');
+  fs.renameSync(tmp, configFile);
   return { ok: true, added: !before.includes(projectID), configFile };
 }
 
@@ -181,6 +205,7 @@ export async function runLogin({ alreadyLoggedIn = false } = {}) {
   let closed = false;
   let finish;
   const result = new Promise((r) => { finish = r; });
+  const expired = () => Date.now() >= deadline;
 
   const server = await startLocalServer({
     secret,
@@ -207,6 +232,7 @@ export async function runLogin({ alreadyLoggedIn = false } = {}) {
       if (req.method === 'POST' && restPath === '/login') {
         if (session) { sendJson(res, 200, { ok: true, account: session.account, next: 'reload' }); return; }
         const body = await readJsonBody(req);
+        if (body?.tooLarge) { sendJson(res, 413, { ok: false, error: '提交内容太大，请刷新页面重试。' }); return; }
         if (!body) { sendJson(res, 200, { ok: false, error: '提交内容读不出来，请刷新页面重试。' }); return; }
         const srv = normalizeServer(body.server);
         const account = String(body.account || '').trim();
@@ -214,13 +240,18 @@ export async function runLogin({ alreadyLoggedIn = false } = {}) {
         if (!srv) { sendJson(res, 200, { ok: false, error: '请填写禅道地址。' }); return; }
         if (!account) { sendJson(res, 200, { ok: false, error: '请填写账号。' }); return; }
         if (!password) { sendJson(res, 200, { ok: false, error: '请填写密码。' }); return; }
-        if (Date.now() >= deadline) {
+        if (expired()) {
           sendJson(res, 200, { ok: false, error: '本次登录已超时，请回到 AI 助手重新运行登录。' });
           return;
         }
         try {
           const token = await requestToken(srv, account, password);
           await verifyToken(srv, token, account);
+          // 换令牌可能跨过截止时间：超时后再写 auth.json，会让「终端说失败」和「其实登录好了」对不上
+          if (expired()) {
+            sendJson(res, 200, { ok: false, error: '本次登录已超时，请回到 AI 助手重新运行登录。' });
+            return;
+          }
           const file = saveAuth(srv, account, token);
           session = { server: srv, account, token };
           console.log(`登录成功：${account}（登录信息已保存到 ${file}）`);
@@ -234,6 +265,7 @@ export async function runLogin({ alreadyLoggedIn = false } = {}) {
 
       if (req.method === 'GET' && restPath === '/projects') {
         if (!session) { sendJson(res, 200, { ok: false, error: '还没登录，请先登录。' }); return; }
+        if (expired()) { sendJson(res, 200, { ok: false, error: '本次操作已超时，请回到 AI 助手重新运行命令。' }); return; }
         try {
           const list = await listMyProjects();
           // 标出「上次的默认迭代」在哪个项目下：只查配置里允许的项目，不逐个拉全部 39 个
@@ -271,6 +303,7 @@ export async function runLogin({ alreadyLoggedIn = false } = {}) {
       if (req.method === 'POST' && restPath === '/save') {
         if (!session) { sendJson(res, 200, { ok: false, error: '还没登录，请先登录。' }); return; }
         const body = await readJsonBody(req);
+        if (body?.tooLarge) { sendJson(res, 413, { ok: false, error: '提交内容太大，请刷新页面重试。' }); return; }
         const pid = Number(body?.projectID);
         const eid = String(body?.executionID ?? '').trim();
         if (!Number.isInteger(pid) || pid <= 0 || !eid) {
@@ -287,6 +320,11 @@ export async function runLogin({ alreadyLoggedIn = false } = {}) {
           const es = await listProjectExecutions(pid);
           if (!es.some((e) => String(e.id) === eid)) {
             sendJson(res, 200, { ok: false, error: '这个迭代不在所选项目下面，不能保存。' });
+            return;
+          }
+          // 网络往返可能跨过截止时间：超时后再保存会让「终端说超时失败」和「配置其实写好了」对不上
+          if (expired()) {
+            sendJson(res, 200, { ok: false, error: '本次操作已超时，请回到 AI 助手重新运行命令。' });
             return;
           }
           const r = saveSelection(pid, eid);
@@ -314,7 +352,7 @@ export async function runLogin({ alreadyLoggedIn = false } = {}) {
     console.log('浏览器会打开禅道登录页面，请在页面里填写禅道地址、账号、密码。');
   }
   console.log(`  ${openUrl}`);
-  if (!openUrlInBrowser(openUrl)) {
+  if (!(await openUrlInBrowser(openUrl))) {
     console.log('没能自动打开浏览器，请把上面这个地址复制到浏览器地址栏打开。');
   }
 

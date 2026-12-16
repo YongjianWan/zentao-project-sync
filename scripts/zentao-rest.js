@@ -95,12 +95,24 @@ function headers() {
   return { Token: authInfo().token, 'Content-Type': 'application/json' };
 }
 
+/** 单次 REST 请求的超时（毫秒）。禅道在 VPN 掉线时会「连上了但不回包」，没有超时就会永久挂着。 */
+const REQUEST_TIMEOUT_MS = 30 * 1000;
+
 async function request(method, path, body) {
-  const res = await fetch(apiBase() + path, {
-    method,
-    headers: headers(),
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  let res;
+  try {
+    res = await fetch(apiBase() + path, {
+      method,
+      headers: headers(),
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch (e) {
+    if (e?.name === 'TimeoutError' || e?.name === 'AbortError') {
+      throw new Error(`禅道接口 ${Math.round(REQUEST_TIMEOUT_MS / 1000)} 秒没有响应，网络或禅道服务可能不通，请稍后重试`);
+    }
+    throw e;
+  }
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch { /* 非 JSON 响应 */ }

@@ -9,7 +9,7 @@
 | `SKILL.md` | skill 主说明，同事的 AI 助手照着执行 |
 | `references/` | 三份参考文件：首次使用、字段与禅道限制、异常情况处理 |
 | `CHANGELOG.md` | 版本记录；版本号与 SKILL.md 表头的 `version`、`metadata.version` 保持一致 |
-| `config.example.json` | 配置示例，同事复制成 `~/.zentao-sync/config.json` |
+| `config.example.json` | 配置示例；正常流程由网页保存自动写 `~/.zentao-sync/config.json`，只在高级手动配置时照它复制 |
 | `scripts/cli.js` | exe 入口，规整命令行参数后交给 `scripts/sync.js` |
 | `scripts/sync.js` | 各子命令（login、setup、executions、export、plan、apply、verify、validate）与三方比对、写回闸门 |
 | `scripts/zentao-rest.js` | 禅道 REST v2 读写（任务列表按 pager 分页读全）、登录态读取、项目/迭代列表、实测接口限制 |

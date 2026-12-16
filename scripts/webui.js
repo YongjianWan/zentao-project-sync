@@ -7,7 +7,7 @@
  */
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 
 /** 本次运行的一次性口令。 */
 export function newSecret() {
@@ -64,7 +64,15 @@ export function startLocalServer({ secret, handler }) {
         writePlain(res, 403, '403：这个地址缺少本次运行的一次性口令，拒绝访问。');
         return;
       }
-      const rest = url.pathname.split('/').slice(2).map(decodeURIComponent).join('/');
+      // 口令段之外的路段要解码；畸形百分号编码（%ZZ、%E0%A4%A）会让 decodeURIComponent 抛
+      // URIError，在请求回调里抛就是未捕获异常直接崩进程，所以包起来按 400 处理。
+      let rest;
+      try {
+        rest = url.pathname.split('/').slice(2).map(decodeURIComponent).join('/');
+      } catch {
+        writePlain(res, 400, '400：请求地址里的编码不合法。');
+        return;
+      }
       const restPath = rest ? `/${rest}` : '/';
       Promise.resolve(handler(restPath, url, req, res)).catch(() => {
         if (!res.headersSent) sendJson(res, 500, { ok: false, error: '页面服务内部错误，请回到 AI 助手重试' });
@@ -119,91 +127,92 @@ export function sendJson(res, code, obj) {
   res.end(JSON.stringify(obj));
 }
 
-/** 读 JSON 请求体（上限 64KB；超了按失败处理）。 */
+/**
+ * 读 JSON 请求体（上限 64KB）。超限时返回 {tooLarge:true}，由调用方回 413——
+ * 原来的写法是先 destroy 请求再回 200，会往已销毁的 socket 写响应。
+ * 解析失败或流错误返回 null。
+ */
 export function readJsonBody(req, limit = 64 * 1024) {
+  // 超限时只停止缓存、不 destroy 连接：直接断开会话，客户端看到的是网络错误，
+  // 拿不到服务端想回的 413。继续把流读完（上限 4MB），让响应能正常发出去；
+  // 攻击性的大包在这个上限之上才彻底断开。
+  const hardLimit = 4 * 1024 * 1024;
   return new Promise((resolve) => {
     let size = 0;
+    let tooLarge = false;
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > limit) {
+      if (size > limit && !tooLarge) tooLarge = true;
+      if (size > hardLimit) {
         req.destroy();
-        resolve(null);
+        resolve({ tooLarge: true });
         return;
       }
-      chunks.push(c);
+      if (!tooLarge) chunks.push(c);
     });
     req.on('end', () => {
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch {
-        resolve(null);
+      if (tooLarge) resolve({ tooLarge: true });
+      else {
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        } catch {
+          resolve(null);
+        }
       }
     });
-    req.on('error', () => resolve(null));
+    req.on('error', () => resolve({ tooLarge: true }));
   });
 }
 
 /**
- * Windows 上用系统默认程序打开 URL 或本地文件。
+ * 跑一个「启动后就该退出」的 Windows 命令，按退出码判成功。
+ * execFile 走进程池、不阻塞事件循环；超时或启动失败（ENOENT）都算失败。
+ * 为什么不用 spawn：spawn 的 ENOENT 只发异步 'error'，同步永远拿不到失败，
+ * 结果就是「明明没打开，却告诉同事已打开」。
+ */
+function runLauncher(cmd, args, env) {
+  return new Promise((done) => {
+    execFile(cmd, args, { timeout: 8000, windowsHide: true, env }, (e) => {
+      done(!e && true);
+    });
+  });
+}
+
+/**
+ * Windows 上用系统默认程序打开 URL 或本地文件，返回 Promise<boolean>。
  *
  * 不用 `cmd /c start`：实测在受限环境（沙箱、某些策略）下 start 会被「拒绝访问」；
- * 改走 rundll32 url.dll,FileProtocolHandler，它按系统默认关联打开，失败时自动退回
- * PowerShell 的 Start-Process。三条路径都只把路径作为独立参数传进去，不拼 shell 字符串。
+ * 改走 rundll32 url.dll,FileProtocolHandler（Windows 自带，按扩展名/协议走系统默认关联，
+ * 实测 0.2 秒内以退出码 0 结束；找不到目标时给 ENOENT 或非零退出码），失败再兜底
+ * PowerShell 的 Start-Process。三条路径都只把目标作为独立参数传，不拼 shell 字符串。
  */
-function openOnWindows(target) {
-  // 1) rundll32：Windows 自带，按扩展名/协议走系统默认关联，不经过任何 shell
+async function openOnWindows(target) {
+  // 1) rundll32
+  if (await runLauncher('rundll32', ['url.dll,FileProtocolHandler', target])) return true;
+  // 2) PowerShell Start-Process：路径经环境变量传，不拼进命令字符串——
+  //    文件名里有引号、$ 都不会被解释。
+  return runLauncher('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command',
+    'Start-Process -FilePath $env:ZENTAO_SYNC_OPEN_TARGET'], { ...process.env, ZENTAO_SYNC_OPEN_TARGET: target });
+}
+
+/** 用系统默认浏览器打开 URL；打开失败返回 false（调用方打印地址让人手动打开）。 */
+export async function openUrlInBrowser(url) {
   try {
-    const p = spawn('rundll32', ['url.dll,FileProtocolHandler', target], {
-      detached: true, stdio: 'ignore', windowsHide: true,
-    });
-    p.on('error', () => { /* 由下面的 PowerShell 兜底 */ });
-    p.unref();
-    return true;
-  } catch {
-    // 继续走 PowerShell
-  }
-  // 2) PowerShell Start-Process：兜底（rundll32 在个别精简系统上被裁掉时）。
-  //    路径经环境变量传进去，不拼进命令字符串——文件名里有引号、$ 都不会被解释。
-  try {
-    spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command',
-      'Start-Process -FilePath $env:ZENTAO_SYNC_OPEN_TARGET'], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-      env: { ...process.env, ZENTAO_SYNC_OPEN_TARGET: target },
-    }).unref();
-    return true;
+    if (process.platform === 'win32') return await openOnWindows(url);
+    if (process.platform === 'darwin') return await runLauncher('open', [url]);
+    return await runLauncher('xdg-open', [url]);
   } catch {
     return false;
   }
 }
 
-/** 用系统默认浏览器打开 URL；启动失败返回 false（调用方打印地址让人手动打开）。 */
-export function openUrlInBrowser(url) {
+/** 用系统默认程序打开本地文件；打开失败返回 false。 */
+export async function openWithDefaultApp(filePath) {
   try {
-    if (process.platform === 'win32') return openOnWindows(url);
-    if (process.platform === 'darwin') {
-      spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
-      return true;
-    }
-    spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** 用系统默认程序打开本地文件。 */
-export function openWithDefaultApp(filePath) {
-  try {
-    if (process.platform === 'win32') return openOnWindows(filePath);
-    if (process.platform === 'darwin') {
-      spawn('open', [filePath], { detached: true, stdio: 'ignore' }).unref();
-      return true;
-    }
-    spawn('xdg-open', [filePath], { detached: true, stdio: 'ignore' }).unref();
-    return true;
+    if (process.platform === 'win32') return await openOnWindows(filePath);
+    if (process.platform === 'darwin') return await runLauncher('open', [filePath]);
+    return await runLauncher('xdg-open', [filePath]);
   } catch {
     return false;
   }
