@@ -670,10 +670,6 @@ function collectUnsynced(diffs, unsupported) {
 function writePreviewReport({ P, entries, conflicts, unsynced, taskCount, stateData, execution, xmlPath }) {
   const file = path.join(P.out, `预演报告-${stamp()}.html`);
   ensureDir(path.dirname(file));
-  const nameOf = (id) => {
-    const e = entries.find((x) => String(x.id) === String(id));
-    return e?.name || '';
-  };
   const html = buildReportHtml({
     createdAt: nowStr(),
     project: String(stateData.project),
@@ -684,7 +680,6 @@ function writePreviewReport({ P, entries, conflicts, unsynced, taskCount, stateD
     conflicts,
     unsynced,
     taskCount,
-    nameOf,
   });
   fs.writeFileSync(file, html, 'utf8');
   return file;

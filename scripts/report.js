@@ -67,10 +67,10 @@ function taskGroupBlock(entries) {
   return blocks.join('');
 }
 
-function conflictRows(conflicts, nameOf) {
+function conflictRows(conflicts) {
   return conflicts.map((c) => `<tr>
-    <td><span class="tid">#${esc(c.id)}</span> ${esc(nameOf(c.id) || '')}</td>
-    <td>${esc(c.label)}</td>
+    <td><span class="tid">#${esc(c.id)}</span> ${esc(c.name || '')}</td>
+    <td class="field">${esc(c.label)}</td>
     <td class="num">${String(c.base ?? '') === '' ? '（空）' : esc(c.base)}</td>
     <td class="num">${String(c.file ?? '') === '' ? '（空）' : esc(c.file)}</td>
     <td class="num">${String(c.zentao ?? '') === '' ? '（空）' : esc(c.zentao)}</td>
@@ -108,7 +108,7 @@ export function buildReportHtml(p) {
     : `<div class="none">没有要写回的改动。Project 文件与禅道现状一致，或改动都在下面的冲突/同步不了里。</div>`;
   const conflictBlock = conflicts.length
     ? `<table class="tbl wide"><thead><tr><th>任务</th><th>字段</th><th class="num">上次同步时的值</th><th class="num">Project 里的值</th><th class="num">禅道现在的值</th><th>怎么处理</th></tr></thead>
-       <tbody>${conflictRows(conflicts, p.nameOf || (() => ''))}</tbody></table>`
+       <tbody>${conflictRows(conflicts)}</tbody></table>`
     : `<div class="none">没有冲突。</div>`;
   const unsyncedBlock = unsynced.length
     ? `<table class="tbl wide"><thead><tr><th>任务</th><th>条目</th><th>原因</th></tr></thead><tbody>${unsyncedRows(unsynced)}</tbody></table>`
@@ -173,7 +173,8 @@ h1{font-size:22px;font-weight:650;letter-spacing:-.2px;margin:0}
 tr.action td{background:var(--green-bg);border-radius:8px}
 .act{display:inline-block;font-size:11.5px;font-weight:700;color:#fff;background:var(--green);border-radius:999px;
   padding:0 8px;line-height:19px;margin-right:8px}
-.howto{color:var(--gray);font-size:12.5px;max-width:340px}
+.howto{color:var(--gray);font-size:12.5px;min-width:260px}
+.tbl td.field{white-space:nowrap}
 .why{color:var(--gray);font-size:12.5px}
 .foot-note{margin-top:28px;padding:18px 20px;background:#fff;border:1px solid var(--line);border-radius:14px;
   color:var(--gray);font-size:13.5px;line-height:1.9}
