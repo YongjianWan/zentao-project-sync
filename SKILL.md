@@ -34,7 +34,7 @@ metadata:
 | 读回 | 每写一个任务立刻从禅道重读，逐字段和刚写的值比对，不一致即中止。 |
 | 复核 | 写完后再核对新副本一遍，剩余差异为零才算完成。 |
 | 冲突 | 同一任务的同一字段，排期文件和禅道都改过且值不同。 |
-| 单包 | `zentao-project-sync.zip`（GitHub Releases 下载），含 `zentao-sync.exe`、本文件、references 和使用说明，解压即用。 |
+| 单包 | `zentao-project-sync.zip`（仓库的 `downloads/` 里有，GitHub Releases 也能下载），含 `zentao-sync.exe`、本文件、references 和使用说明，解压即用。 |
 
 ## 三、一次同步的主线
 

@@ -51,7 +51,7 @@ node dev/benchmark.js
 node dev/build.js --node-only
 ```
 
-Windows x64 开发机另备 Bun 后运行 `node dev/build.js`，可用 `BUN_EXE` 指定现有二进制文件。产出独立程序、Windows 单包和 Node 源码包。验收通过后才把 Windows 包和 SHA-256 校验值发到 GitHub Releases，安装包不提交进仓库。
+Windows x64 开发机另备 Bun 后运行 `node dev/build.js`，可用 `BUN_EXE` 指定现有二进制文件。产出独立程序、Windows 单包和 Node 源码包。验收通过后才把 Windows 包和 SHA-256 校验值放入 downloads，并把同一份发到 GitHub Releases。
 
 `dev/project-roundtrip.ps1` 使用桌面版 Project 复验合成数据。可选的 `npm run test:browser` 需要开发机有 Playwright 和 Chromium，`WEB_TEST_BROWSER` 可指定 Chrome 路径，`SYNC_TEST_EXE` 可指定待测的 Windows 程序。指定 `SYNC_TEST_OFFICE=1` 可以把真实 Project 编辑和重新打开也纳入浏览器验收。已有 Project 进程时该测试会退出，避免干扰用户工作。
 
