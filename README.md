@@ -1,60 +1,24 @@
-# 禅道 × Microsoft Project
+# 合序 3.0.0 · 项目同步助手
 
-从禅道导出排期，用 Project 编辑，再把双方各自的改动合在一起。写回前可以逐项核对。原文件保留，每次同步生成一份新 XML。
+工程技术团队以一份 Microsoft Project 主计划发布项目任务，在禅道执行并回填。Windows x64 发布包中的 **合序.exe** 可独立运行，内置字体、图标、两份 MPP 和 Project 连接组件。首次使用和路演步骤见 [使用说明](使用说明.txt)。
 
-**[下载 Windows 64 位单包](https://github.com/zhujiatengjiyunhudong-a11y/zentao-project-sync/raw/refs/heads/main/downloads/zentao-project-sync.zip)**　·　[首次使用](references/首次使用.md)　·　[异常恢复](references/异常情况处理.md)　·　[校验值](https://github.com/zhujiatengjiyunhudong-a11y/zentao-project-sync/blob/main/downloads/SHA256SUMS.txt)
+## 组织一次同步
 
-解压后双击 **zentao-sync.exe**。浏览器会在本机打开排期助手。无需安装禅道 CLI、Node.js、Bun 或 Python，也不用在终端输入命令。需要能访问禅道的账号和网络。编辑排期时需有 Microsoft Project 或兼容的 XML 编辑工具。本包不含 Office，可执行程序未做数字签名。
+1. 项目经理从[标准模板](templates/标准项目计划.mpp)另存本项目主计划，参照[填写指南](templates/填写指南.md)编排，不复用已发布项目。
+2. 登录并选择可见的禅道项目。确认分阶段的执行范围。单执行自动沿用，多执行按唯一同名和日期提出建议，项目经理核对。
+3. 查看变更明细，处理有冲突的字段。预览不发布任务。确认后按原路径更新本机 MPP，写入前保存备份，写入后读回核实。
+4. 技术负责人在禅道已绑定工作下细化子任务，工程人员填报事实。经理追加工作、调整计划后再次检查。首轮发布、恢复和含远程写入的同步显示范围确认。无写入风险的普通本地回传可在核对页直接确认。
+5. 交接前完成同步，导出交接记录，携同 MPP 交由授权接任人。旧负责人应停用旧副本。历史冲突和不一致请参阅[恢复方法](references/异常情况处理.md)。
 
-## 第一次怎么用
+## 使用条件与责任
 
-1. **登录并选迭代**。粘贴禅道首页链接，在本机页面输入账号和密码。搜索项目和迭代名称，保存选择。
-2. **在 Project 排期**。导出并打开任务。改完选择「文件 → 另存为」，文件类型选 XML。不要直接提交 MPP。
-3. **核对并同步**。把另存的 XML 拖回网页，核对要写到禅道和要带回文件的两组改动。对冲突字段逐项选择来源，确认后再写入。
-4. **下次继续**。打开本次生成的新文件。没有本地编辑时，直接用上次文件查看团队的新进展，不必每次重新导出。
+- 本机计划接入需要 Windows、可用的 Microsoft Project 桌面版和 Windows PowerShell 5.1。已实测 Project 16.0。保存并退出全部 Project 窗口再检查。
+- 服务仅在本机回环地址临时运行，默认一小时无操作结束。优先以系统 Edge 应用窗口显示，缺少 Edge 时尝试默认浏览器。密码只用于本次登录，勾选记住时用当前 Windows 用户加密保存登录信息。使用可信禅道根地址，优先 HTTPS。
+- 项目负责人确保独立工作从主计划发起，不删除或复用已发布编号。执行、工时、状态流转及权限由禅道控制。助手能拦截违规同步，无法阻止有权限的人绕过助手直接操作禅道或本机文件。
+- 站点需支持禅道 v1 登录和 v2 的项目、执行、用户、任务查询与创建修改接口。执行名称、账号、任务类型和站点通知以实际环境为准。仅在获准的项目中使用。交接、备份、报告含业务信息，请按单位内部要求保管。
 
-![两端修改同一截止日期时，在页面上选择保留哪个值](docs/preview.png)
+## 源码与验证
 
-图为本机浏览器测试，使用模拟数据。上方摘要按方向统计，下面逐项展示任务和数值。预览阶段不会写入禅道。
+Node 版使用 Node 18 及以上，当前验证使用 Node 26。运行 `npm start`，或 `npm run demo` 仅作隔离演示。命令见[启动和检查](references/命令行.md)。开发验证依赖说明随源码交付。旧 2.x XML 兼容测试仅供回归，桌面程序只提供 Project 起点。
 
-## 能同步哪些内容
-
-| 场景 | 助手如何处理 |
-|---|---|
-| 两端分别改了不同字段 | 合并名称、起止日期、预计工时、实际工时、剩余工时和指派人。可选择双向、只更新文件或只写禅道 |
-| 两端改了同一字段 | 显示上次值和双方当前值，可以选一边或暂不处理 |
-| 禅道增加任务 | 合入新副本。已有的本地备注、依赖和任务标识继续保留 |
-| Project 新增任务 | 默认留在文件。可以明确选择新建，或在核对身份后关联已有同名任务 |
-| 开始、完成和重新激活 | 根据实际与剩余工时、状态等预演具体动作。成功后读回核对 |
-| 一边缺行、失去权限、提交中断 | 不推断删除，不自动重试写入。对缺失或未核实的任务保留提示 |
-
-工具通过 XML 交换排期，不在后台持续轮询。多人分配、复杂分时工时和状态变化有额外限制。详见[字段与边界](references/字段与禅道限制.md)。
-
-## 使用 AI 助手
-
-将解压后含有 [SKILL.md](SKILL.md) 的整个目录导入支持本地工具的助手。可以说「打开禅道排期助手，我来选这次要排期的项目」或「核对这份排期，只告诉我两边改了什么」。密码只在本机登录页输入。宿主若不能启动本地应用，可以直接双击使用。
-
-## 维护与验证
-
-本版 **2.1.0** 合并了上游 [1.2.0 的网页流程](https://github.com/YongjianWan/zentao-project-sync/commit/aff348284f12caf83480b288ca9e756e564f770b) 和本分支的双向引擎。见[对照评估与验证记录](docs/verification-2.1.md)和[变更日志](CHANGELOG.md)。真实禅道 22.2 做了只读验证。写入、创建和断线恢复通过本机模拟接口验证。
-
-<details>
-<summary>源码运行、测试与打包</summary>
-
-源码使用 Node.js 18 以上和 [dproject](vendor/dproject/NOTICE.md)。无需安装运行依赖。常规离线测试不访问个人项目。
-
-```sh
-node scripts/sync.js start
-npm test
-node dev/demo.js
-node dev/benchmark.js
-node dev/build.js --node-only
-```
-
-Windows x64 开发机另备 Bun 后运行 `node dev/build.js`，可用 BUN_EXE 指定现有二进制文件。产出独立程序、Windows 单包和 Node 源码包。验收通过后才将 Windows 包和 SHA-256 校验值放入 downloads。
-
-`dev/project-roundtrip.ps1` 使用桌面版 Project 复验合成数据。可选的 `npm run test:browser` 需要开发机有 Playwright 和 Chromium，WEB_TEST_BROWSER 可指定 Chrome 路径，SYNC_TEST_EXE 可指定待测的 Windows 程序。指定 SYNC_TEST_OFFICE=1 可以把真实 Project 编辑和重新打开也纳入浏览器验收。已有 Project 进程时该测试会退出，避免干扰用户工作。
-
-[命令行参数](references/命令行.md) · [本机页面规格](docs/Product-Design-Spec.md) · [第三方许可](vendor/dproject/LICENSE)
-
-</details>
+产品规则及实际边界见[字段与禅道限制](references/字段与禅道限制.md)。版本记录见[变更记录](CHANGELOG.md)。

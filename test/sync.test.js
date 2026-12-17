@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { mergeMSPDI } from '../scripts/merge.js';
 import { readMSPDI } from '../scripts/mspdi.js';
 
-const cli = fileURLToPath(new URL('../scripts/sync.js', import.meta.url));
+const cli = fileURLToPath(new URL('../dev/compat-v2.js', import.meta.url));
 const execution = {
   id: 21,
   project: 7,

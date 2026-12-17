@@ -1,7 +1,7 @@
 /**
  * node dev/build.js             Node 源码包 + Windows x64 独立程序及其 Skill 包
  * node dev/build.js --node-only 仅 Node 源码包。无需安装 npm 依赖或外部归档工具。
- * 可通过 BUN_EXE 指定已有的 Bun，不会自行安装或修改 PATH。
+ * 可通过 BUN_EXE 指定已有的 Bun 1.4.5，不会自行安装或修改 PATH。
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -11,114 +11,135 @@ import zlib from 'node:zlib';
 import { createHash, randomUUID } from 'node:crypto';
 import { ROOT } from '../scripts/config.js';
 
-const dist = path.join(ROOT, 'dist');
-const exe = 'zentao-sync.exe';
+const dist = path.join(ROOT, 'dist', 'hexu');
+const exe = '合序.exe';
 const shared = [
-  'SKILL.md',
   'README.md',
+  'SKILL.md',
+  '使用说明.txt',
   'CHANGELOG.md',
-  'config.example.json',
   'references/首次使用.md',
   'references/字段与禅道限制.md',
   'references/异常情况处理.md',
   'references/命令行.md',
+  'templates/标准项目计划.mpp',
+  'templates/示例项目计划.mpp',
+  'templates/填写指南.md',
+  'assets/Manrope-OFL.txt',
+  'assets/NotoSansSC-OFL.txt',
+  'assets/Lucide-LICENSE.txt',
   'vendor/dproject/LICENSE',
   'vendor/dproject/NOTICE.md',
 ];
-
-// 限定目录、扩展名和固定文档。工作区中的登录态、配置、个人 XML、清单及整个 dist 均不会递归打包。
-function sources(dir, pattern) {
+const runtimeFiles = [
+  'assets/app.js',
+  'assets/index.html',
+  'assets/icons.js',
+  'assets/style.css',
+  'assets/ribbon.png',
+  'assets/mark.svg',
+  'assets/Manrope.ttf',
+  'assets/NotoSansSC.ttf',
+  'scripts/office-bridge.ps1',
+  'vendor/dproject/LICENSE',
+  ...shared.filter((n) => n.endsWith('.mpp') || (n.endsWith('.txt') && n.startsWith('assets/'))),
+];
+function sources(folder, match) {
   return fs
-    .readdirSync(path.join(ROOT, dir), { withFileTypes: true })
-    .filter((item) => item.isFile() && pattern.test(item.name))
-    .map((item) => dir + '/' + item.name)
+    .readdirSync(path.join(ROOT, folder), { withFileTypes: true })
+    .filter((f) => f.isFile() && match.test(f.name))
+    .map((f) => folder + '/' + f.name)
     .sort();
 }
-
 function nodeFiles() {
   return [
-    ...shared,
-    'package.json',
-    '使用说明.txt',
-    'docs/preview.png',
-    'docs/Product-Design-Spec.md',
-    'docs/verification-2.1.md',
-    'dev/build.js',
-    'dev/demo.js',
-    'dev/benchmark.js',
-    'dev/test.js',
-    'dev/check_mspdi.py',
-    'dev/project-roundtrip.ps1',
-    'dev/mock-site.js',
-    'dev/browser-flow.js',
-    'dev/browser-office.ps1',
-    'vendor/dproject/dproject.js',
-    'vendor/dproject/package.json',
-    ...sources('scripts', /^[a-z0-9-]+\.js$/),
-    ...sources('test', /^[a-z0-9.-]+\.test\.js$/),
-    ...sources('vendor/dproject/src', /\.js$/),
-    ...sources('vendor/dproject/src/types', /\.js$/),
+    ...new Set([
+      ...shared,
+      ...runtimeFiles,
+      'assets/hexu.ico',
+      'config.example.json',
+      'package.json',
+      'docs/Product-Design-Spec.md',
+      'docs/接口契约.md',
+      'docs/开发任务.md',
+      'docs/设计系统.md',
+      'dev/build.js',
+      'dev/test.js',
+      'dev/browser-studio.js',
+      'dev/browser-load.js',
+      'dev/studio-fixture.js',
+      'dev/studio-office.js',
+      'dev/mock-site.js',
+      'dev/compat-v2.js',
+      'dev/office-verify.js',
+      'dev/office-fixtures.ps1',
+      'dev/office-templates.ps1',
+      'dev/edit-example.ps1',
+      'dev/verify-dialog.ps1',
+      'vendor/dproject/dproject.js',
+      'vendor/dproject/package.json',
+      ...sources('scripts', /^[a-z0-9-]+\.js$/),
+      ...sources('test', /^[a-z0-9.-]+\.test\.js$/),
+      ...sources('vendor/dproject/src', /\.js$/),
+      ...sources('vendor/dproject/src/types', /\.js$/),
+    ]),
   ];
 }
-
 function buildExe() {
-  const localBun = path.join(dist, 'build-tools', 'node_modules', '@oven', 'bun-windows-x64', 'bin', 'bun.exe');
-  const bun = process.env.BUN_EXE || (fs.existsSync(localBun) ? localBun : 'bun');
-  const temp = path.join(dist, 'build-' + randomUUID() + '.exe');
-  const flags = [
-    '--no-compile-autoload-dotenv',
-    '--no-compile-autoload-bunfig',
-    '--windows-hide-console',
-    '--windows-title=ZenTao Project Sync',
-    '--windows-version=2.1.0.0',
-  ];
-  // Windows Bun 1.4.5 从中文路径复制自身到编译产物时报 ENOENT。
-  // 仅把同一份编译运行时暂存到独立临时目录，原工具路径和目标路径保持不变。
-  let staging;
+  const local = path.join(ROOT, 'dist/build-tools/node_modules/@oven/bun-windows-x64/bin/bun.exe');
+  const bin = process.env.BUN_EXE || (fs.existsSync(local) ? local : 'bun');
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'hexu-build-'));
+  const out = path.join(staging, 'hexu.exe'),
+    app = path.join(staging, 'entry.js');
+  const ico = path.join(staging, 'hexu.ico'),
+    compiler = path.join(staging, 'bun.exe');
+  const resources = Object.fromEntries(
+    runtimeFiles.map((rel) => [rel, fs.readFileSync(path.join(ROOT, rel)).toString('base64')])
+  );
   try {
-    if (process.platform === 'win32' && process.arch === 'x64' && /[^\x00-\x7f]/.test(bun)) {
-      if (/[^\x00-\x7f]/.test(os.tmpdir())) throw new Error('请将 BUN_EXE 指向不含中文的 Bun 程序路径');
-      staging = fs.mkdtempSync(path.join(os.tmpdir(), 'zentao-build-'));
-      const runtime = path.join(staging, 'bun.exe');
-      fs.copyFileSync(bun, runtime, fs.constants.COPYFILE_EXCL);
-      flags.push('--compile-executable-path=' + runtime);
+    const flags = [
+      'build',
+      '--compile',
+      '--target=bun-windows-x64',
+      '--no-compile-autoload-dotenv',
+      '--no-compile-autoload-bunfig',
+      '--windows-hide-console',
+      '--windows-title=Hexu Project Sync',
+      '--windows-version=3.0.0.0',
+      '--windows-icon=' + ico,
+    ];
+    if (fs.existsSync(bin)) {
+      fs.copyFileSync(bin, compiler, fs.constants.COPYFILE_EXCL);
+      flags.push('--compile-executable-path=' + compiler);
     }
-    execFileSync(
-      bun,
-      [
-        'build',
-        '--compile',
-        '--target=bun-windows-x64',
-        ...flags,
-        '--outfile=' + temp,
-        path.join(ROOT, 'scripts', 'cli.js'),
-      ],
-      { cwd: ROOT, stdio: 'inherit', windowsHide: true }
+    fs.copyFileSync(path.join(ROOT, 'assets/hexu.ico'), ico);
+    const from = JSON.stringify(path.join(ROOT, 'scripts/studio.js').replaceAll('\\', '/'));
+    fs.writeFileSync(
+      app,
+      'import {launch} from ' +
+        from +
+        ';\nglobalThis.hexuResources=' +
+        JSON.stringify(resources) +
+        ';\nlaunch().catch(e=>{console.error(e.message);process.exitCode=1});'
     );
-  } catch (error) {
-    if (error.code === 'ENOENT') throw new Error('请用 BUN_EXE 指定 Bun，或运行 node dev/build.js --node-only');
-    throw error;
-  } finally {
-    if (staging) {
-      const runtime = path.join(staging, 'bun.exe');
-      if (fs.existsSync(runtime)) fs.unlinkSync(runtime);
-      fs.rmdirSync(staging);
-    }
-  }
-  if (!fs.statSync(temp).size) throw new Error('Bun 未生成有效的可执行程序');
-  if (process.platform === 'win32' && process.arch === 'x64') {
-    const version = execFileSync(temp, ['--version'], {
+    execFileSync(bin, [...flags, '--outfile=' + out, app], {
       cwd: ROOT,
+      stdio: 'inherit',
+      windowsHide: true,
+    });
+    const actual = execFileSync(out, ['--version'], {
       encoding: 'utf8',
       windowsHide: true,
       timeout: 15000,
     }).trim();
-    const expected = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
-    if (version !== expected) throw new Error('请检查独立程序的命令入口和 package.json 版本是否一致');
+    if (actual !== JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'))).version)
+      throw new Error('构建版本不符');
+    fs.copyFileSync(out, path.join(dist, exe));
+  } finally {
+    for (const target of [out, app, ico, compiler]) if (fs.existsSync(target)) fs.unlinkSync(target);
+    fs.rmdirSync(staging);
   }
-  fs.renameSync(temp, path.join(dist, exe));
 }
-
 // ZIP32。路径用正斜杠和 UTF-8，固定归档时间，兼容 Windows 资源管理器和跨平台解压工具。
 // Node 22 之前的 zlib 没有 crc32。保留同等算法供 Node 18/20 打包。
 function crc32(bytes) {
@@ -179,20 +200,9 @@ function buildZip(name, entries) {
   );
 }
 
-try {
-  if (process.argv.slice(2).some((flag) => flag !== '--node-only'))
-    throw new Error('用法 node dev/build.js [--node-only]');
-  fs.mkdirSync(dist, { recursive: true });
-  buildZip('zentao-project-sync-node.zip', nodeFiles());
-  if (!process.argv.includes('--node-only')) {
-    buildExe();
-    buildZip('zentao-project-sync.zip', [
-      '使用说明.txt',
-      exe,
-      ...shared.filter((f) => !['config.example.json', 'README.md'].includes(f)),
-    ]);
-  }
-} catch (error) {
-  console.error('[build] ' + error.message);
-  process.exitCode = 1;
+fs.mkdirSync(dist, { recursive: true });
+if (!process.argv.includes('--node-only') && !process.argv.includes('--package-only')) buildExe();
+if (!process.argv.includes('--exe-only')) {
+  buildZip('合序-3.0.0-源码与测试.zip', nodeFiles());
+  if (!process.argv.includes('--node-only')) buildZip('合序-3.0.0-Windows-x64.zip', [exe, ...shared]);
 }

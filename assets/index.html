@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>合序 · 项目同步助手</title>
+    <link rel="icon" href="mark.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="style.css" />
+    <script src="icons.js" defer></script>
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <main id="app">
+      <div class="splash"><img src="mark.svg" width="56" alt="合序" />正在连接本机助手…</div>
+    </main>
+    <div id="toasts" role="status" aria-live="polite"></div>
+    <dialog id="dialog" aria-labelledby="modal-title"></dialog>
+    <dialog id="working" aria-labelledby="wait-title"></dialog>
+  </body>
+</html>
