@@ -1,3 +1,6 @@
-// Windows 独立版和 Node 共用入口，不启动控制台子进程，也不需要外部 CLI。
-import { run } from './sync.js';
-run(process.argv);
+// Windows 双击入口和 Node 源码入口共用同一个从 Project 出发的流程。
+import { launch } from './studio.js';
+launch().catch((e) => {
+  console.error(e.message);
+  process.exitCode = 1;
+});

@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { mockSite } from '../dev/mock-site.js';
 import { mergeMSPDI } from '../scripts/merge.js';
 import { readMSPDI } from '../scripts/mspdi.js';
-const cli = fileURLToPath(new URL('../scripts/cli.js', import.meta.url));
+const cli = fileURLToPath(new URL('../dev/compat-v2.js', import.meta.url));
 const binary = process.env.SYNC_TEST_EXE;
 const secretPattern = /http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{64}\//;
 

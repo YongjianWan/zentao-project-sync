@@ -9,27 +9,50 @@ import { paths, positiveID } from './config.js';
 
 export const LOGIN_HINT = '还没登录或登录已过期，请在同一数据目录运行 zentao-sync.exe login';
 const CLI_HINT = '禅道 CLI 登录态无效，请核对 CLI 安装并执行 zentao auth login --web --select';
-export function authFile() { return paths().authFile; }
+export function authFile() {
+  return paths().authFile;
+}
 
-function object(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
-function plainText(v) { return typeof v === 'string' && !/[\x00-\x1f\x7f]/.test(v); }
+function object(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+function plainText(v) {
+  return typeof v === 'string' && !/[\x00-\x1f\x7f]/.test(v);
+}
 
 /** 地址是部署根目录，不能含账号密码、查询串、片段或本地文件协议。 */
 export function normalizeServer(raw) {
-  const err = new Error('请填写禅道根地址，例如 https://example.org/zentao，不含账号、密码、查询参数或页面路径');
+  const err = new Error(
+    '请填写禅道根地址，例如 https://example.org/zentao，不含账号、密码、查询参数或页面路径'
+  );
   if (!plainText(raw) || !raw.trim() || /[\\?#@\s]/.test(raw.trim())) throw err;
   const s = raw.trim();
   if (s.includes('://') && !/^https?:\/\/[^/]/i.test(s)) throw err;
   let url;
-  try { url = new URL(s.includes('://') ? s : 'https://' + s); } catch { throw err; }
-  if (!['https:', 'http:'].includes(url.protocol) || !url.hostname || url.username || url.password
-    || /\/(?:api\.php(?:\/|$)|[^/]*\.(?:html?|php)\/?$)/i.test(url.pathname)) throw err;
+  try {
+    url = new URL(s.includes('://') ? s : 'https://' + s);
+  } catch {
+    throw err;
+  }
+  if (
+    !['https:', 'http:'].includes(url.protocol) ||
+    !url.hostname ||
+    url.username ||
+    url.password ||
+    /\/(?:api\.php(?:\/|$)|[^/]*\.(?:html?|php)\/?$)/i.test(url.pathname)
+  )
+    throw err;
   return url.href.replace(/\/+$/, '');
 }
 
 function credentials(j) {
-  if (!plainText(j?.account) || !j.account.trim() || typeof j.token !== 'string'
-    || !/^[\x21-\x7e]+$/.test(j.token)) return null;
+  if (
+    !plainText(j?.account) ||
+    !j.account.trim() ||
+    typeof j.token !== 'string' ||
+    !/^[\x21-\x7e]+$/.test(j.token)
+  )
+    return null;
   return { server: normalizeServer(j.server), account: j.account, token: j.token };
 }
 
@@ -39,13 +62,17 @@ export function readAuthFile() {
   try {
     const j = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
     return credentials(j);
-  } catch { return null; }
+  } catch {
+    return null;
+  }
 }
 
 /** CLI 0.4.4 的 token 命令读取默认 Profile。Windows npm 包直接由 Node 启动，避免 cmd 解析路径。 */
 function readCliAuth() {
-  const dirs = (process.env.PATH || process.env.Path || '').split(path.delimiter)
-    .map(s => s.replace(/^"|"$/g, '')).filter(dir => path.isAbsolute(dir));
+  const dirs = (process.env.PATH || process.env.Path || '')
+    .split(path.delimiter)
+    .map((s) => s.replace(/^"|"$/g, ''))
+    .filter((dir) => path.isAbsolute(dir));
   const win = process.platform === 'win32';
   const args = ['token', '--format=json', '--no-input'];
   try {
@@ -55,13 +82,16 @@ function readCliAuth() {
         if (!win || !fs.existsSync(path.join(dir, 'zentao.cmd'))) continue;
         const script = path.join(dir, 'node_modules', 'zentao-cli', 'bin', 'zentao.js');
         if (!fs.existsSync(script)) break;
-        bin = [dir, ...dirs].map(d => path.join(d, 'node.exe')).find(p => fs.existsSync(p));
+        bin = [dir, ...dirs].map((d) => path.join(d, 'node.exe')).find((p) => fs.existsSync(p));
         if (!bin) break;
         args.unshift(script);
       }
       const out = execFileSync(bin, args, {
-        encoding: 'utf8', timeout: 15000, windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NO_COLOR: '1' },
+        encoding: 'utf8',
+        timeout: 15000,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, NO_COLOR: '1' },
       });
       const j = JSON.parse(out);
       if (j?.ok === false || j?.status === 'fail') break;
@@ -69,13 +99,23 @@ function readCliAuth() {
       if (result) return result;
       break;
     }
-  } catch { /* 子进程错误中可能带令牌，不能透传 */ }
+  } catch {
+    /* 子进程错误中可能带令牌，不能透传 */
+  }
   throw new Error(CLI_HINT);
 }
 
 // 即使另一个窗口中途更新了登录信息，本次命令也不会切换站点或账号。
 let session;
-export function resetAuthCache() { session = undefined; }
+export function resetAuthCache() {
+  session = undefined;
+}
+/** 桌面版默认只在本次进程保有凭据，不回落至其它用户的文件。 */
+export function useSession(value) {
+  const auth = credentials(value);
+  if (!auth) throw new Error('登录信息不完整，请重新登录。');
+  session = { file: authFile(), auth: Object.freeze(auth) };
+}
 export function authInfo() {
   const mode = process.env.ZENTAO_SYNC_AUTH ?? 'file';
   if (!['file', 'cli'].includes(mode)) throw new Error('ZENTAO_SYNC_AUTH 只允许 file 或 cli');
@@ -103,9 +143,25 @@ function responseError(message, http, uncertain = false) {
 
 /** 只传递已知字段名和处理建议，不向终端回显可能包含凭据、HTML 和任务内容的原文。 */
 function refusal(json, http) {
-  const fields = Object.keys(object(json.error) ? json.error : object(json.message) ? json.message : {})
-    .filter(k => ['assignedTo', 'estStarted', 'deadline', 'estimate', 'consumed', 'left', 'realStarted',
-      'currentConsumed', 'finishedDate', 'name', 'executionID', 'pri', 'type'].includes(k));
+  const fields = Object.keys(
+    object(json.error) ? json.error : object(json.message) ? json.message : {}
+  ).filter((k) =>
+    [
+      'assignedTo',
+      'estStarted',
+      'deadline',
+      'estimate',
+      'consumed',
+      'left',
+      'realStarted',
+      'currentConsumed',
+      'finishedDate',
+      'name',
+      'executionID',
+      'pri',
+      'type',
+    ].includes(k)
+  );
   const hint = fields.length ? '请检查 ' + fields.join('、') : '请核对必填字段、任务状态及迭代日期范围';
   return `禅道拒绝了请求（HTTP ${http}），${hint}`;
 }
@@ -117,13 +173,16 @@ async function request(method, route, body) {
   let res, text;
   try {
     res = await fetch(server + '/api.php/v2' + route, {
-      method, signal, redirect: 'manual',
+      method,
+      signal,
+      redirect: 'manual',
       headers: { Token: token, 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     text = await res.text();
   } catch (error) {
-    const why = signal.aborted || ['TimeoutError', 'AbortError'].includes(error?.name) ? '请求超时' : '连接失败或中断';
+    const why =
+      signal.aborted || ['TimeoutError', 'AbortError'].includes(error?.name) ? '请求超时' : '连接失败或中断';
     throw responseError(`禅道${why}，请检查网络、证书和服务器地址`, res?.status, writing);
   }
 
@@ -137,17 +196,25 @@ async function request(method, route, body) {
     throw responseError(`禅道服务异常（HTTP ${http}），请检查服务状态`, http, writing);
   }
   let json;
-  try { json = JSON.parse(text); } catch { /* 包括代理返回的 HTML 登录页 */ }
+  try {
+    json = JSON.parse(text);
+  } catch {
+    /* 包括代理返回的 HTML 登录页 */
+  }
   if (!object(json)) {
     throw responseError(`禅道响应不是有效的 JSON 对象（HTTP ${http}），请核对站点和登录状态`, http, writing);
   }
-  const failed = !res.ok || ['fail', 'failure', 'failed', 'error'].includes(json.status)
-    || json.success === false || json.ok === false || !!json.error;
+  const failed =
+    !res.ok ||
+    ['fail', 'failure', 'failed', 'error'].includes(json.status) ||
+    json.success === false ||
+    json.ok === false ||
+    !!json.error;
   if (failed) {
     const reason = refusal(json, http);
     if (!writing) throw responseError(reason, http);
-    if (method==='POST' && [json.id,json.data?.id,json.task?.id].some(id=>id!=null)) {
-      throw responseError('创建响应同时包含失败和任务 ID',http,true);
+    if (method === 'POST' && [json.id, json.data?.id, json.task?.id].some((id) => id != null)) {
+      throw responseError('创建响应同时包含失败和任务 ID', http, true);
     }
     return { ok: false, http, body: { error: reason } };
   }
@@ -156,7 +223,9 @@ async function request(method, route, body) {
 
 function dateValue(v, field, withTime = false) {
   if (v == null || v === '' || /^0000-00-00(?:[T ]00:00:00)?$/.test(v)) return '';
-  const match = typeof v === 'string' && /^(\d{4}-\d{2}-\d{2})(?:[T ]((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?)?$/.exec(v);
+  const match =
+    typeof v === 'string' &&
+    /^(\d{4}-\d{2}-\d{2})(?:[T ]((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?)?$/.exec(v);
   const date = match && new Date(match[1] + 'T00:00:00Z');
   if (!match || !Number.isFinite(date.getTime()) || !date.toISOString().startsWith(match[1])) {
     throw new Error(`${field} 日期无效，请检查年月日`);
@@ -166,8 +235,11 @@ function dateValue(v, field, withTime = false) {
 
 export function numStr(v, field = '工时') {
   if (v === null || v === undefined || v === '') return '';
-  if (!['string', 'number'].includes(typeof v) || !/^\d+(?:\.\d+)?$/.test(String(v))
-      || !Number.isSafeInteger(Math.round(Number(v) * 10000))) {
+  if (
+    !['string', 'number'].includes(typeof v) ||
+    !/^\d+(?:\.\d+)?$/.test(String(v)) ||
+    !Number.isSafeInteger(Math.round(Number(v) * 10000))
+  ) {
     throw new Error(`${field} 必须是有限非负数`);
   }
   return String(Number(Number(v).toFixed(4)));
@@ -175,7 +247,8 @@ export function numStr(v, field = '工时') {
 
 function accountOf(v) {
   const account = object(v) ? v.account : (v ?? '');
-  if (!plainText(account) || account.trim() !== account) throw new Error('指派人账号格式无效，请核对任务分配');
+  if (!plainText(account) || account.trim() !== account)
+    throw new Error('指派人账号格式无效，请核对任务分配');
   return account;
 }
 
@@ -187,16 +260,20 @@ export function snapshot(t) {
   const consumed = numStr(t.consumed, '已消耗');
   if (progress === '') {
     const total = Number(left) + Number(consumed);
-    if (t.status === 'done' || (t.status === 'closed' && dateValue(t.finishedDate, '实际完成', true))) progress = '100';
+    if (t.status === 'done' || (t.status === 'closed' && dateValue(t.finishedDate, '实际完成', true)))
+      progress = '100';
     else if (left !== '' && consumed !== '') {
       // 剩余大于零时避免四舍五入为 100，误发完成动作。
-      progress = String(total ? Math.min(Number(left) > 0 ? 99 : 100, Math.round(Number(consumed) * 100 / total)) : 0);
+      progress = String(
+        total ? Math.min(Number(left) > 0 ? 99 : 100, Math.round((Number(consumed) * 100) / total)) : 0
+      );
     }
   }
   if (Number(progress) > 100) throw new Error(`禅道任务 ${id} 完成度超出 0 到 100`);
   return {
     id,
     name: t.name ?? '',
+    type: typeof t.type === 'string' ? t.type : '',
     execution: t.execution == null ? '' : positiveID(t.execution, '迭代 ID'),
     parent: String(t.parent ?? 0),
     isParent: String(t.isParent ?? 0),
@@ -217,17 +294,39 @@ export function snapshot(t) {
 
 function normalizeTask(t, executionID) {
   const id = positiveID(t?.id, '禅道任务 ID');
-  const required = ['execution', 'name', 'status', 'estStarted', 'deadline', 'assignedTo', 'estimate', 'left', 'consumed'];
+  if ([t?.deleted, t?.isTpl].some((v) => v != null && !['0', '', false, 0].includes(v)))
+    throw new Error('禅道任务 #' + id + ' 已删除、属于模板或状态异常，请核查任务列表后重试。');
+  const required = [
+    'execution',
+    'name',
+    'status',
+    'estStarted',
+    'deadline',
+    'assignedTo',
+    'estimate',
+    'left',
+    'consumed',
+  ];
   if (!executionID) required.push('pri', 'realStarted'); // 普通 PUT 须回填当前保护字段
-  const missing = required.filter(k => !Object.hasOwn(t, k));
+  const missing = required.filter((k) => !Object.hasOwn(t, k));
   if (missing.length) throw new Error(`禅道任务 ${id} 缺少字段 ${missing.join('、')}，请核对接口版本和权限`);
   let snap;
-  try { snap = snapshot(t); } catch (e) { throw new Error(`禅道任务 ${id} 的${e.message}`); }
+  try {
+    snap = snapshot(t);
+  } catch (e) {
+    throw new Error(`禅道任务 ${id} 的${e.message}`);
+  }
   if (!snap.execution || (executionID && snap.execution !== executionID)) {
     throw new Error(`任务 ${id} 不属于本次迭代，请重新核对范围`);
   }
-  if (!plainText(snap.name) || !snap.name.trim() || !plainText(snap.status) || !snap.status
-    || [snap.estimate, snap.consumed, snap.left].includes('') || (!executionID && snap.pri === '')) {
+  if (
+    !plainText(snap.name) ||
+    !snap.name.trim() ||
+    !plainText(snap.status) ||
+    !snap.status ||
+    [snap.estimate, snap.consumed, snap.left].includes('') ||
+    (!executionID && snap.pri === '')
+  ) {
     throw new Error(`禅道任务 ${id} 名称、状态、工时或优先级不完整，请核对任务详情`);
   }
   return { ...t, ...snap };
@@ -236,7 +335,8 @@ function normalizeTask(t, executionID) {
 async function detail(kind, id) {
   const { body } = await request('GET', `/${kind}s/${id}`);
   const item = object(body[kind]) ? body[kind] : body;
-  if (!object(item) || String(item.id) !== id) throw new Error(`禅道返回的 ${kind} ID 与请求的 ${id} 不符，请核对站点和权限`);
+  if (!object(item) || String(item.id) !== id)
+    throw new Error(`禅道返回的 ${kind} ID 与请求的 ${id} 不符，请核对站点和权限`);
   return item;
 }
 
@@ -273,7 +373,9 @@ async function list(route, key, size, label) {
     const { body } = await request('GET', `${route}${sep}recPerPage=${size}&pageID=${page}`);
     const rows = body[key];
     const pager = body.pager ?? {};
-    const fail = reason => { throw new Error(`${label}第 ${page} 页${reason}，已停止，请重新读取完整列表`); };
+    const fail = (reason) => {
+      throw new Error(`${label}第 ${page} 页${reason}，已停止，请重新读取完整列表`);
+    };
     if (!Array.isArray(rows) || !object(pager)) fail('格式错误');
     if (pager.pageID !== undefined && pageCount(pager.pageID) !== page) fail('页码不符');
     const count = pageCount(pager.recTotal ?? body.total);
@@ -304,27 +406,42 @@ async function list(route, key, size, label) {
 
 // 仅把名称、状态、日期和标识传给选择页。旧站点未按项目筛选时再在本机过滤。
 function option(row) {
-  return {id:Number(positiveID(row.id)), name:String(row.name||''),status:String(row.status||''),
-    begin:dateValue(row.begin,'开始'), end:row.end==='长期'?'长期':dateValue(row.end,'结束')};
+  return {
+    id: Number(positiveID(row.id)),
+    name: String(row.name || ''),
+    status: String(row.status || ''),
+    begin: dateValue(row.begin, '开始'),
+    end: row.end === '长期' ? '长期' : dateValue(row.end, '结束'),
+  };
 }
-export async function listMyProjects(){
-  const rows=await list('/projects','projects',200,'项目列表');
+export async function listMyProjects() {
+  const rows = await list('/projects?browseType=all', 'projects', 200, '项目列表');
   return rows.map(option);
 }
-export async function listProjectExecutions(projectID){
-  const pid=positiveID(projectID,'项目 ID');
-  const rows=await list('/executions?project='+pid+'&browseType=all','executions',200,'迭代列表');
-  return rows.filter(e=>String(e.project)===pid).map(option);
+export async function listProjectExecutions(projectID) {
+  const pid = positiveID(projectID, '项目 ID');
+  const rows = await list(
+    '/executions?project=' + pid + '&status=all&browseType=all',
+    'executions',
+    200,
+    '迭代列表'
+  );
+  return rows.filter((e) => String(e.project) === pid).map(option);
 }
 
 export async function listTasks(executionID) {
   const id = positiveID(executionID, '迭代 ID');
-  const rows = await list(`/executions/${id}/tasks?browseType=all&orderBy=id_asc`, 'tasks', 1000, '任务列表');
-  return rows.map(t => normalizeTask(t, id));
+  const rows = await list(
+    `/executions/${id}/tasks?status=all&browseType=all&orderBy=id_asc`,
+    'tasks',
+    1000,
+    '任务列表'
+  );
+  return rows.map((t) => normalizeTask(t, id));
 }
 export async function userAccounts() {
   const users = await list('/users', 'users', 600, '用户列表');
-  return users.map(u => ({ account: u.account, realname: u.realname ?? '' }));
+  return users.map((u) => ({ account: u.account, realname: u.realname ?? '' }));
 }
 export async function listExecutions() {
   const rows = await list('/executions?browseType=all', 'executions', 1000, '迭代列表');
@@ -334,11 +451,33 @@ export async function listExecutions() {
 // 禅道 22.2 的普通 PUT 会重置未传的 pri 和 realStarted。调用方必须依据刚读回的详情回填。
 // 状态和完成度仅通过专门动作改变，不接受直接写 status 或 progress。
 const fieldsByAction = {
-  update: ['name', 'estStarted', 'deadline', 'estimate', 'consumed', 'left', 'assignedTo', 'pri', 'realStarted'],
+  update: [
+    'name',
+    'estStarted',
+    'deadline',
+    'estimate',
+    'consumed',
+    'left',
+    'assignedTo',
+    'pri',
+    'realStarted',
+  ],
   start: ['realStarted', 'consumed', 'left', 'assignedTo'],
   finish: ['currentConsumed', 'consumed', 'realStarted', 'finishedDate', 'assignedTo'],
   activate: ['left', 'assignedTo'],
-  create: ['executionID', 'type', 'name', 'assignedTo', 'estStarted', 'deadline', 'estimate', 'pri', 'module', 'story', 'desc'],
+  create: [
+    'executionID',
+    'type',
+    'name',
+    'assignedTo',
+    'estStarted',
+    'deadline',
+    'estimate',
+    'pri',
+    'module',
+    'story',
+    'desc',
+  ],
 };
 
 function checkFields(fields, action) {
@@ -360,37 +499,48 @@ function checkFields(fields, action) {
       throw new Error(`${key} 字段无效`);
     }
   }
-  if (fields.estStarted && fields.deadline && fields.estStarted > fields.deadline) throw new Error('预计开始不能晚于截止日期');
-  if (action === 'create' && (!fields.executionID || !fields.name || !fields.type)) throw new Error('创建任务需指定迭代、名称和类型');
+  if (fields.estStarted && fields.deadline && fields.estStarted > fields.deadline)
+    throw new Error('预计开始不能晚于截止日期');
+  if (action === 'create' && (!fields.executionID || !fields.name || !fields.type))
+    throw new Error('创建任务需指定迭代、名称和类型');
   if (action === 'activate' && !fields.assignedTo) throw new Error('重新激活必须填写指派人');
-  if (['start', 'activate'].includes(action) && !(Number(fields.left) > 0)) throw new Error('剩余工时必须大于 0');
+  if (['start', 'activate'].includes(action) && !(Number(fields.left) > 0))
+    throw new Error('剩余工时必须大于 0');
   if (action === 'finish' && !(Number(fields.currentConsumed) > 0)) throw new Error('本次消耗必须大于 0');
 }
 
 async function change(taskID, action, fields) {
   const id = positiveID(taskID, '任务 ID');
-  const method = action === 'delete' ? 'DELETE' : 'PUT';
-  if (method !== 'DELETE') checkFields(fields, action);
-  const suffix = ['delete', 'update'].includes(action) ? '' : '/' + action;
-  const result = await request(method, `/tasks/${id}${suffix}`, fields);
+  checkFields(fields, action);
+  const suffix = action === 'update' ? '' : '/' + action;
+  const result = await request('PUT', `/tasks/${id}${suffix}`, fields);
   if (!result.ok) return result;
   if (result.body.status !== 'success') throw responseError('禅道未明确返回写入成功', result.http, true);
   return { ok: true, http: result.http, body: { status: 'success' } };
 }
-export async function putTask(id, payload) { return change(id, 'update', payload); }
-export async function startTask(id, payload) { return change(id, 'start', payload); }
-export async function finishTask(id, payload) { return change(id, 'finish', payload); }
-export async function activateTask(id, payload) { return change(id, 'activate', payload); }
-export async function deleteTask(id) { return change(id, 'delete'); }
+export async function putTask(id, payload) {
+  return change(id, 'update', payload);
+}
+export async function startTask(id, payload) {
+  return change(id, 'start', payload);
+}
+export async function finishTask(id, payload) {
+  return change(id, 'finish', payload);
+}
+export async function activateTask(id, payload) {
+  return change(id, 'activate', payload);
+}
 
 export async function createTask(fields) {
   checkFields(fields, 'create');
   const { ok, http, body } = await request('POST', '/tasks', fields);
-  if (!ok) throw Object.assign(responseError(body.error,http),{rejected:true});
-  const values = [body.id, body.task?.id, body.data?.id].filter(v => v != null);
+  if (!ok) throw Object.assign(responseError(body.error, http), { rejected: true });
+  const values = [body.id, body.task?.id, body.data?.id].filter((v) => v != null);
   try {
-    const ids = new Set(values.map(v => positiveID(v, '新任务 ID')));
+    const ids = new Set(values.map((v) => positiveID(v, '新任务 ID')));
     if (ids.size === 1) return { id: [...ids][0] };
-  } catch { /* ID 非法与缺失都无法安全建立关联 */ }
+  } catch {
+    /* ID 非法与缺失都无法安全建立关联 */
+  }
   throw responseError('未收到唯一有效的新任务 ID', http, true);
 }
