@@ -1,8 +1,12 @@
 ---
 name: zentao-project-sync
+display_name: 合序 · 项目同步助手
+version: 3.0.0
 description: 工程项目从标准 Microsoft Project 主计划发布任务到禅道，核对执行进度、分阶段同步、处理冲突和中断恢复。使用随包提供的合序桌面助手。
 license: 内部许可
 metadata:
+  audience: ai
+  validation: offline-checked-live-pending
   version: "3.0.0"
 ---
 
@@ -10,6 +14,6 @@ metadata:
 
 Windows 包从本目录打开「合序.exe」。源码包使用 `node scripts/cli.js`。只需路演则用 `--demo`，或选择「体验离线演示」。模拟数据不触达真实站点。
 
-首次先用 templates/标准项目计划.mpp 另存，按 templates/填写指南.md 编排。使用 project 主文件和规划好的禅道执行。登录、选择、检查、确认都在本机窗口内完成。不要索取明文密码。不要提供从禅道创建 MPP 的第二入口。
+首次先用 templates/标准项目计划.mpp 另存，按 templates/填写指南.md 编排。参照[办理步骤](references/办理步骤.md)，使用 Project 主文件和规划好的禅道执行。登录、选择、检查、确认都在本机窗口内完成。不要索取明文密码。不要提供从禅道创建 MPP 的第二入口。
 
 用户只要求检查时停在预览。远程写入和主文件替换按当次授权处理，确认前核对账号、项目、执行、字段和变化。结果未核实不得报告成功，勿重复创建或擅改编号。实际工时和状态由禅道填报。详见 references/字段与禅道限制.md 和 references/异常情况处理.md。

@@ -2,6 +2,10 @@
 
 工程技术团队以一份 Microsoft Project 主计划发布项目任务，在禅道执行并回填。Windows x64 发布包中的 **合序.exe** 可独立运行，内置字体、图标、两份 MPP 和 Project 连接组件。首次使用和路演步骤见 [使用说明](使用说明.txt)。
 
+## 版本与下载
+
+本次更新提供 3.0 源码和[办理步骤](references/办理步骤.md)。仓库 [downloads](downloads/) 中保留的是 2.1 系列 XML 安装包，不能用于 3.0 的 MPP 工作流程。请在 [Releases](https://github.com/YongjianWan/zentao-project-sync/releases) 核对版本号，或使用下方源码启动方式。
+
 ## 组织一次同步
 
 1. 项目经理从[标准模板](templates/标准项目计划.mpp)另存本项目主计划，参照[填写指南](templates/填写指南.md)编排，不复用已发布项目。
