@@ -2,7 +2,7 @@
 
 从禅道导出排期，用 Project 编辑，再把双方各自的改动合在一起。写回前可以逐项核对。原文件保留，每次同步生成一份新 XML。
 
-**[下载 Windows 64 位单包](https://github.com/YongjianWan/zentao-project-sync/releases/latest/download/zentao-project-sync.zip)**　·　[首次使用](references/首次使用.md)　·　[异常恢复](references/异常情况处理.md)　·　[校验值](https://github.com/YongjianWan/zentao-project-sync/releases/latest/download/SHA256SUMS.txt)
+**[下载 Windows 64 位单包](https://github.com/YongjianWan/zentao-project-sync/releases/latest/download/zentao-project-sync.zip)**　·　[办理步骤](references/办理步骤.md)　·　[异常恢复](references/异常情况处理.md)　·　[校验值](https://github.com/YongjianWan/zentao-project-sync/releases/latest/download/SHA256SUMS.txt)
 
 解压后双击 **zentao-sync.exe**。浏览器会在本机打开排期助手。无需安装禅道 CLI、Node.js、Bun 或 Python，也不用在终端输入命令。需要能访问禅道的账号和网络。编辑排期时需有 Microsoft Project 或兼容的 XML 编辑工具。本包不含 Office，可执行程序未做数字签名。
 

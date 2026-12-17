@@ -18,7 +18,7 @@ const shared = [
   'README.md',
   'CHANGELOG.md',
   'config.example.json',
-  'references/首次使用.md',
+  'references/办理步骤.md',
   'references/字段与禅道限制.md',
   'references/异常情况处理.md',
   'references/命令行.md',
