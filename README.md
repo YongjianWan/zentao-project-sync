@@ -21,14 +21,14 @@
 
 | 场景 | 助手如何处理 |
 |---|---|
-| 两端分别改了不同字段 | 合并名称、起止日期、预计工时、实际工时、剩余工时和指派人。可选择双向、只更新文件或只写禅道 |
+| 两端分别改了不同字段 | 合并任务名称、预计开始、截止日期、预计工时、实际工时和剩余工时、指派人。可选择双向、只更新文件或只写禅道 |
 | 两端改了同一字段 | 显示上次值和双方当前值，可以选一边或暂不处理 |
 | 禅道增加任务 | 合入新副本。已有的本地备注、依赖和任务标识继续保留 |
 | Project 新增任务 | 默认留在文件。可以明确选择新建，或在核对身份后关联已有同名任务 |
 | 开始、完成和重新激活 | 根据实际与剩余工时、状态等预演具体动作。成功后读回核对 |
 | 一边缺行、失去权限、提交中断 | 不推断删除，不自动重试写入。对缺失或未核实的任务保留提示 |
 
-工具通过 XML 交换排期，不在后台持续轮询。多人分配、复杂分时工时和状态变化有额外限制。详见[字段与边界](references/字段与禅道限制.md)。
+工具通过 XML 交换排期，不在后台持续轮询。多人分配、复杂分时工时和状态变化有额外限制。详见[字段与禅道限制](references/字段与禅道限制.md)。
 
 ## 使用 AI 助手
 
@@ -36,7 +36,7 @@
 
 ## 维护与验证
 
-本版 **2.1.0** 合并了上游 [1.2.0 的网页流程](https://github.com/YongjianWan/zentao-project-sync/commit/aff348284f12caf83480b288ca9e756e564f770b) 和本分支的双向引擎。见[对照评估与验证记录](docs/verification-2.1.md)和[变更日志](CHANGELOG.md)。真实禅道 22.2 做了只读验证。写入、创建和断线恢复通过本机模拟接口验证。
+本版 **2.1.1** 只改了文档，程序与 2.1.0 相同。2.1.0 合并了上游 [1.2.0 的网页流程](https://github.com/YongjianWan/zentao-project-sync/commit/aff348284f12caf83480b288ca9e756e564f770b) 和本分支的双向引擎。见[对照评估与验证记录](docs/verification-2.1.md)和[变更日志](CHANGELOG.md)。真实禅道 22.2 做了只读验证。写入、创建和断线恢复通过本机模拟接口验证。
 
 <details>
 <summary>源码运行、测试与打包</summary>
@@ -51,9 +51,9 @@ node dev/benchmark.js
 node dev/build.js --node-only
 ```
 
-Windows x64 开发机另备 Bun 后运行 `node dev/build.js`，可用 BUN_EXE 指定现有二进制文件。产出独立程序、Windows 单包和 Node 源码包。验收通过后才将 Windows 包和 SHA-256 校验值放入 downloads。
+Windows x64 开发机另备 Bun 后运行 `node dev/build.js`，可用 `BUN_EXE` 指定现有二进制文件。产出独立程序、Windows 单包和 Node 源码包。验收通过后才将 Windows 包和 SHA-256 校验值放入 downloads。
 
-`dev/project-roundtrip.ps1` 使用桌面版 Project 复验合成数据。可选的 `npm run test:browser` 需要开发机有 Playwright 和 Chromium，WEB_TEST_BROWSER 可指定 Chrome 路径，SYNC_TEST_EXE 可指定待测的 Windows 程序。指定 SYNC_TEST_OFFICE=1 可以把真实 Project 编辑和重新打开也纳入浏览器验收。已有 Project 进程时该测试会退出，避免干扰用户工作。
+`dev/project-roundtrip.ps1` 使用桌面版 Project 复验合成数据。可选的 `npm run test:browser` 需要开发机有 Playwright 和 Chromium，`WEB_TEST_BROWSER` 可指定 Chrome 路径，`SYNC_TEST_EXE` 可指定待测的 Windows 程序。指定 `SYNC_TEST_OFFICE=1` 可以把真实 Project 编辑和重新打开也纳入浏览器验收。已有 Project 进程时该测试会退出，避免干扰用户工作。
 
 [命令行参数](references/命令行.md) · [本机页面规格](docs/Product-Design-Spec.md) · [第三方许可](vendor/dproject/LICENSE)
 
