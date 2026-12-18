@@ -10,6 +10,9 @@ import { desktop, resource, remember, recall, forget, validLocalFile, openWindow
 import * as office from './office.js';
 import * as tx from './transaction.js';
 import { showcase } from './showcase.js';
+import { commitNew, makePlan, previewNew, projectFolder, provisionState } from './project-start.js';
+import { sameFile, fileVersion } from './transaction-store.js';
+import { delaysFor } from './schedule.js';
 
 const files = new Map([
   ['/', ['assets/index.html', 'text/html; charset=utf-8']],
@@ -88,8 +91,18 @@ function execSignature(executions) {
   );
 }
 const api = {
-  async getTask(id) {
-    return z.snapshot(await z.getTask(id));
+  async childrenOf(id) {
+    const t = await z.getTask(id);
+    if (!Object.hasOwn(t, 'children')) return null;
+    const items = Object.values(t.children || {});
+    return items.map((c) => ({
+      id: positiveID(c.id, '子任务'),
+      parent: String(c.parent),
+      execution: String(c.execution),
+    }));
+  },
+  async getTask(id, users) {
+    return z.snapshot(await z.getTask(id, users));
   },
   async listTasks(eid) {
     return (await z.listTasks(eid)).map(z.snapshot);
@@ -105,6 +118,7 @@ function publicRows(rows) {
 export async function startStudio({
   native = desktop,
   bridge = office,
+  provision,
   root = path.join(dataDir(), 'hexu-3'),
   demoOnly = false,
   rememberLogin = true,
@@ -124,18 +138,25 @@ export async function startStudio({
     closed = false,
     timeout,
     finish;
-  let lastResult, latestPreview, restoreId;
+  let lastResult,
+    latestPreview,
+    restoreId,
+    selectedPlan,
+    newReview,
+    inspection,
+    previewStore = {};
   const finished = new Promise((done) => {
     finish = done;
   });
   const invalidate = () => {
     if (checked?.scope) tx.invalidate(checked.scope);
-    checked = latestPreview = restoreId = undefined;
+    checked = latestPreview = restoreId = newReview = inspection = undefined;
   };
   const clear = () => {
     invalidate();
     session = randomUUID();
-    lastResult = project = imported = file = undefined;
+    previewStore = {};
+    lastResult = project = imported = file = selectedPlan = undefined;
     executions = [];
   };
   const enterDemo = () => {
@@ -197,6 +218,7 @@ export async function startStudio({
       executions,
       api: sim?.api || api,
       office: sim?.office || bridge,
+      previewStore,
       handoff: imported,
       check(mode) {
         ensure();
@@ -221,8 +243,134 @@ export async function startStudio({
     executions = chosen.executions;
     const status = tx.status(ctx());
     if (status.ownerMatch && status.file) file = status.file;
-    if (!sim) atomic(profile(), String(id));
+    if (!sim) {
+      atomic(profile(), String(id));
+      rememberDraft();
+    }
   }
+  const provider = async () => provision || (await import('./site-provision.js'));
+  const activePlan = () =>
+    !sim && file && project
+      ? {
+          kind: 'bound',
+          fileName: path.basename(file),
+          projectId: project.id,
+          available: fs.existsSync(file),
+          canOpen: fs.existsSync(file),
+        }
+      : null;
+  function planDetails() {
+    if (!file || sim) return null;
+    if (project) return activePlan();
+    return {
+      ...selectedPlan,
+      fileName: path.basename(file),
+      available: fs.existsSync(file),
+      canOpen: fs.existsSync(file),
+    };
+  }
+  function firstScope(siteApi) {
+    const captured = session;
+    return {
+      root,
+      file,
+      site: auth.server,
+      owner: auth.account,
+      office: bridge,
+      siteApi,
+      previewStore,
+      api,
+      ensure() {
+        ensure();
+        requireThat(!sim && session === captured, '账号或主计划已变更，请重试。', 409);
+      },
+      listProjects,
+      listExecutions,
+    };
+  }
+  function draftProfile() {
+    return profile() + '.plan.json';
+  }
+  function rememberDraft() {
+    if (!auth || sim) return;
+    atomic(
+      draftProfile(),
+      JSON.stringify({ file: project ? '' : file || '', kind: selectedPlan?.kind || '' })
+    );
+  }
+  function restoreDraft() {
+    if (sim || !auth || !fs.existsSync(draftProfile())) return false;
+    try {
+      const raw = JSON.parse(fs.readFileSync(draftProfile(), 'utf8'));
+      if (!raw.file || !['new', 'empty', 'blocked'].includes(raw.kind)) return false;
+      file = validLocalFile(raw.file);
+      selectedPlan = { kind: 'empty' };
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  async function identify(candidate) {
+    ensure();
+    validLocalFile(candidate);
+    const before = fileVersion(candidate);
+    const data = await bridge.readPlan(candidate);
+    requireThat(before === fileVersion(candidate), '读取时计划已变化，请重新选择。', 409);
+    const rows = data.rows;
+    requireThat(Array.isArray(rows), '未能读取主计划内容。');
+    const stamps = new Set(rows.map((r) => r.stamp).filter(Boolean));
+    const assigned = rows.some((r) => r.id || r.key || r.stamp);
+    const possible = await listProjects();
+    const matches = [];
+    for (const item of possible) {
+      const dir = projectFolder(root, auth.server, item.id);
+      if (!fs.existsSync(dir)) continue;
+      const status = tx.status({
+        dir,
+        projectId: item.id,
+        site: auth.server,
+        owner: auth.account,
+        file: candidate,
+      });
+      if (status.ownerMatch === false || !status.file) continue;
+      if (
+        sameFile(candidate, status.file) ||
+        (status.stamp && stamps.has(status.stamp) && !fs.existsSync(status.file))
+      )
+        matches.push(item.id);
+    }
+    const meta = { root, site: auth.server, owner: auth.account, file: candidate };
+    const prior = provisionState(meta);
+    if (matches.length === 1) {
+      await chooseProject(matches[0]);
+      file = candidate;
+    } else {
+      let issue = '';
+      if (matches.length > 1) issue = '这份主计划对应多份同步记录，请核对项目及历史。';
+      else if (assigned || prior?.complete)
+        issue = '已有任务绑定，不能再次建项。请在原项目继续，换人或换电脑时请连同交接记录一起接收。';
+      else if (prior?.projectId && !possible.some((p) => String(p.id) === prior.projectId))
+        issue = '上次发布已创建项目 #' + prior.projectId + '，当前不可见。请核对访问权限，不会重复创建。';
+      if (!project && !sim && selectedPlan && file && sameFile(file, candidate)) {
+        invalidate();
+        lastResult = undefined;
+      } else clear();
+      file = candidate;
+      selectedPlan = {
+        kind: issue ? 'blocked' : rows.length ? 'new' : 'empty',
+        issue: issue || undefined,
+        directoryCount: data.resources?.filter((r) => r.managed).length,
+      };
+      if (!issue) inspection = { file, version: before, data };
+      rememberDraft();
+    }
+    return data;
+  }
+  async function refreshDirectory(scope) {
+    if (scope.team) scope.users = await scope.team.listInternalUsers();
+    else scope.users = await z.userAccounts();
+  }
+
   function details() {
     const base = {
       session,
@@ -234,6 +382,8 @@ export async function startStudio({
       account: sim?.owner || auth?.account,
       server: sim ? '' : auth?.server,
       rememberLogin,
+      capabilities: { projectFirst: !sim },
+      selectedPlan: planDetails(),
     };
     if (!project) return base;
     const state = tx.status(ctx());
@@ -270,7 +420,7 @@ export async function startStudio({
         executions = fresh;
       }
     }
-    if (!sim && !project) {
+    if (!sim && !project && !selectedPlan && !restoreDraft()) {
       const last = readLast(profile());
       if (last && projects.some((p) => p.id === last)) await chooseProject(last);
     }
@@ -301,13 +451,28 @@ export async function startStudio({
     requireThat(sim || native.available(), '需要在安装 Microsoft Project 的 Windows 电脑上打开计划。');
     if (!sim) validLocalFile(file);
     requireThat(executions.length, '项目下暂无可用执行，请在禅道建立执行或核对权限。');
-    requireThat(
-      !['closed', 'suspended', 'cancel'].includes(project.status),
-      '项目已关闭或暂停，请在禅道核对项目状态。'
-    );
+    if (['closed', 'suspended', 'cancel', 'pause', 'canceled', 'cancelled'].includes(project.status)) {
+      // 项目结束后仍允许有权限的经理收回已发生的执行事实，禁止新建和修改线上记录。
+      const local = tx.status(values);
+      requireThat(
+        (local.active && local.ownerMatch) || imported || local.pending,
+        '项目已结束或暂停，只能选取已绑定的主计划收回执行记录。'
+      );
+      values.executions = executions.map((e) => ({ ...e, status: 'closed' }));
+      values.readOnlySite = true;
+    }
     values.mapping = validateChoices(body.mapping || {}, 'mapping');
     values.choices = validateChoices(body.choices || {}, 'choices');
-    values.users = sim?.users || (await z.userAccounts());
+    if (sim) values.users = sim.users;
+    else {
+      const linked = provisionState({ root, file, site: auth.server, owner: auth.account });
+      if (linked?.projectId && linked.projectId !== String(project.id))
+        throw new Error('主计划已在其他项目开始发布，请回到原项目核对。');
+      values.protocol = 31;
+      const schema31 = linked?.ready || (await bridge.readPlan(file)).schema31 === true;
+      if (schema31) values.team = await provider();
+      await refreshDirectory(values);
+    }
     return values;
   }
 
@@ -346,7 +511,7 @@ export async function startStudio({
           );
         }
         requireThat(post, '没有这个页面。', 404);
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, route === '/preview' ? 2 * 1024 * 1024 : undefined);
         requireThat(
           body && !body.tooLarge && typeof body === 'object' && !Array.isArray(body),
           '请重新选择，提交内容无效或过大。'
@@ -395,6 +560,103 @@ export async function startStudio({
           if (sim) file = sim.file;
           return json(details());
         }
+        // 新建主计划不以禅道项目为前置条件。页面不能传路径或远程写入载荷。
+        if (
+          route === '/plan/create' ||
+          (route === '/file' && body.discover === true) ||
+          route.startsWith('/project/')
+        ) {
+          requireThat(!sim, '演示不更改本机文件或连接真实站点。');
+          requireThat(native.available(), '需要已安装 Microsoft Project 的 Windows 电脑。');
+          if (route === '/plan/create') {
+            requireThat(body.confirm === true && native.savePlan, '请从本机保存窗口创建主计划。');
+            const candidate = await native.savePlan();
+            if (!candidate) return json({ cancelled: true });
+            tick({ message: '读取人员目录并生成主计划副本' });
+            const { directoryCount } = await makePlan(
+              firstScope(await provider()),
+              resource('templates/标准项目计划.mpp'),
+              candidate
+            );
+            clear();
+            file = candidate;
+            selectedPlan = { kind: 'empty', directoryCount };
+            rememberDraft();
+            let opened = false,
+              issue;
+            try {
+              await native.open(file);
+              opened = true;
+            } catch {
+              issue = '文件已经保存，请手动在 Project 中打开，编排后保存并退出。';
+            }
+            return json({ ...details(), directoryCount, opened, issue });
+          }
+          if (route === '/file') {
+            const candidate = await native.choose('file');
+            if (!candidate) return json({ cancelled: true });
+            await identify(candidate);
+            return json(details());
+          }
+          requireThat(file && !project && selectedPlan, '请先打开一份未发布的主计划。');
+          validLocalFile(file);
+          const scope = firstScope(await provider());
+          if (route === '/project/preview') {
+            newReview = undefined;
+            if (!inspection || inspection.file !== file || inspection.version !== fileVersion(file))
+              await identify(file);
+            if (project || selectedPlan?.kind !== 'new') return json(details());
+            const freshScope = firstScope(await provider());
+            freshScope.inspection = inspection;
+            const p = await previewNew(freshScope, body);
+            newReview = p.draft.canApply ? p : undefined;
+            return json({ ...details(), draft: p.draft });
+          }
+          if (route === '/project/commit') {
+            requireThat(
+              body.confirm === true && newReview?.draft.token && newReview.draft.token === body.token,
+              '首次发布的确认已过期，请重新检查。',
+              409
+            );
+            const p = newReview;
+            newReview = inspection = undefined;
+            const result = await commitNew(scope, p, body.token, tick);
+            const saved = file;
+            clear();
+            file = saved;
+            project = result.project;
+            executions = result.executions;
+            atomic(profile(), String(project.id));
+            rememberDraft();
+            lastResult = {
+              ...result.result,
+              rows: publicRows(result.result.rows),
+              backup: result.result.backup,
+            };
+            let projects;
+            try {
+              projects = await listProjects();
+            } catch {
+              projects = [project];
+            }
+            return json({ result: lastResult, projects, ...details() });
+          }
+          requireThat(false, '未找到对应的主计划操作。', 404);
+        }
+        if (!project && !sim && file && (route === '/open' || route === '/inspect')) {
+          if (route === '/open') {
+            await native.open(file);
+            return json();
+          }
+          const data = await identify(file);
+          return json({
+            ...details(),
+            rows: publicRows(data.rows),
+            projectSummary: data.projectSummary,
+            directoryCount: data.resources?.filter((r) => r.managed).length,
+          });
+        }
+
         requireThat(project, '请先选择项目。');
         if (route === '/advance') {
           requireThat(sim, '此操作只用于隔离演示。');
@@ -428,9 +690,10 @@ export async function startStudio({
           const scope = ctx();
           requireThat(file && fs.existsSync(file), '请选择保存好的主计划。');
           if (!sim) validLocalFile(file);
-          const { rows } = await scope.office.readPlan(file);
+          const { rows, projectSummary } = await scope.office.readPlan(file);
           await scope.check();
-          return json({ rows: publicRows(rows), ...details() });
+          const view = publicRows(tx.inspectRows(scope, rows));
+          return json({ rows: view, projectSummary, delays: delaysFor(view), ...details() });
         }
         if (route === '/receipt') {
           const scope = ctx();
@@ -478,8 +741,9 @@ export async function startStudio({
           );
           checked = undefined;
           tick({ message: '复核文件、账号和禅道最新数据' });
-          if (!sim) p.scope.users = await z.userAccounts();
+          if (!sim) await refreshDirectory(p.scope);
           const result = await tx.commit(p.scope, p.token, tick);
+          previewStore = {};
           imported = undefined;
           lastResult = { ...result, rows: publicRows(result.rows), backup: sim ? '' : result.backup };
           return json({ result: lastResult, ...details() });
@@ -500,7 +764,15 @@ export async function startStudio({
             login,
             session: route === '/login' || login ? session : undefined,
             partial: e.partial
-              ? { created: e.partial.created, updated: e.partial.updated, pending: !!e.partial.pending }
+              ? {
+                  created: e.partial.created,
+                  updated: e.partial.updated,
+                  pending: !!e.partial.pending,
+                  step: e.partial.step,
+                  projectId: e.partial.projectId,
+                  executionIds: e.partial.executionIds,
+                  members: e.partial.members,
+                }
               : undefined,
           });
       } finally {
@@ -519,11 +791,11 @@ export async function startStudio({
 export async function launch(argv = process.argv) {
   const args = argv.slice(2);
   if (args.includes('--version')) {
-    console.log('3.0.0');
+    console.log('3.1.0');
     return;
   }
   if (args.includes('--help') || args.includes('help')) {
-    console.log('合序 3.0 · 项目同步助手\n双击启动，或使用 start [--demo] [--no-open] [--data=目录]');
+    console.log('合序 3.1 · 项目同步助手\n双击启动，或使用 start [--demo] [--no-open] [--data=目录]');
     return;
   }
   requireThat(

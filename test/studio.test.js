@@ -57,7 +57,7 @@ test('桌面服务仅接受当前会话和本机同源操作，演示无权读�
   }
 });
 for (const side of ['zentao', 'project'])
-  test('桌面服务四轮完整演示，保留 ' + side + ' 的截止日期和稳定编号', async (t) => {
+  test('桌面服务五轮完整演示，保留 ' + side + ' 的截止日期和稳定编号', async (t) => {
     const { send } = await session(t);
     const publish = async (preview) => {
       assert.ok(preview.canApply, JSON.stringify(preview.items));
@@ -84,6 +84,9 @@ for (const side of ['zentao', 'project'])
     assert.equal(next.rows.filter((r) => r.parentUid === 2).length, 3);
     assert.equal(next.rows.find((r) => r.uid === 4).finish, side === 'project' ? '2027-01-12' : '2027-01-13');
     assert.equal(next.rows.find((r) => r.uid === 3).consumed, 3);
+    assert.equal(next.rows.find((r) => r.id === '101').progress, 50);
+    assert.equal(next.rows.find((r) => r.id === '110').owner, 'xu');
+    assert.equal(next.rows.find((r) => r.id === '110').assignee, 'lin');
     await send('advance');
     const added = await publish((await send('preview')).preview);
     assert.equal(added.created, 1);
@@ -92,6 +95,23 @@ for (const side of ['zentao', 'project'])
     const done = await publish((await send('preview')).preview);
     assert.equal(done.rows.find((r) => r.uid === 25).consumed, 2);
     assert.equal(done.rows.find((r) => r.uid === 25).status, '已完成');
+    assert.equal(done.rows.find((r) => r.id === '113').finishedBy, 'lin');
+    assert.equal(done.rows.find((r) => r.id === '113').assignee, 'chen');
+    await send('advance');
+    const people = (await send('preview')).preview.items.filter((t) => t.field === 'owner' && t.code);
+    assert.equal(people.length, 3);
+    assert.equal(people.find((t) => t.id === '106').finishedBy, 'xu');
+    assert.equal(people.find((t) => t.id === '105').projectAction, 'push');
+    const choices = Object.fromEntries(people.map((t) => [t.code, side]));
+    const applied = await publish((await send('preview', { choices })).preview);
+    const row = (id) => applied.rows.find((r) => r.id === id);
+    assert.equal(row('106').owner, side === 'zentao' ? 'xu' : 'chen');
+    assert.equal(row('106').assignee, '');
+    assert.equal(row('106').finishedBy, 'xu');
+    assert.equal(row('105').owner, side === 'zentao' ? 'chen' : 'lin');
+    assert.equal(row('105').assignee, row('105').owner);
+    assert.equal(row('104').owner, side === 'zentao' ? 'chen' : 'lin');
+    assert.equal(row('104').assignee, 'chen');
     await assert.rejects(send('advance'), /最后一轮/);
     for (const before of r.rows.filter((r) => r.id))
       assert.equal(done.rows.find((r) => r.uid === before.uid).id, before.id);

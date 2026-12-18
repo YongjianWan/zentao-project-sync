@@ -1,4 +1,4 @@
-/** 合序 3.0 独立浏览器回归。默认只在本机演示数据上点按，--office 另用真实 MPP 副本。 */
+/** 合序 3.1 独立浏览器回归。默认只在本机演示数据上点按，--office 另用真实 MPP 副本。 */
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -167,6 +167,12 @@ async function login() {
   await $('[name=password]').fill(site.password);
   await $('[name=password]').press('Enter');
   await capture('03-projects', '#project-list');
+  if (!exe || (await page.locator('.plan-start').count())) {
+    assert.equal(await $('.plan-start h1').innerText(), '主计划工作台');
+    assert.ok(await action('new-plan').isVisible());
+    assert.ok(await action('discover').isVisible());
+    assert.ok(await $('.project-history').isVisible());
+  }
   await $('#project-search').fill('missingsearch');
   await capture('04-empty', '#project-list .empty');
   await $('#project-search').fill('7');
@@ -181,40 +187,59 @@ async function testOffice() {
   chosen = path.join(home, '星港服务平台.mpp');
   fs.copyFileSync(path.join(ROOT, 'templates', '示例项目计划.mpp'), chosen);
   if (exe) {
-    const selected = page.waitForResponse(r=>r.request().method()==='POST' && new URL(r.url()).pathname.endsWith('/file'),{timeout:40000}).catch(()=>null);
-    const helper = (retry) => promisify(execFile)(
-      process.env.HEXU_TEST_PSH || 'pwsh.exe',
-      [
-        '-WindowStyle',
-        'Hidden',
-        '-NoProfile',
-        '-NonInteractive',
-        '-File',
-        path.join(ROOT, 'dev/verify-dialog.ps1'),
-      ],
-      {
-        windowsHide: true,
-        timeout: retry?7000:18000,
-        env: {
-          ...process.env,
-          HEXU_TEST_ROOT: home,
-          HEXU_TEST_PLAN: chosen,
-          HEXU_TEST_OWNER: String(processUnderTest.pid),
-          HEXU_RECHECK_ONLY: retry?'1':'0',
-        },
-      }
-    ).catch((e) => {
-      throw new Error('隔离窗口未能选择测试文件 ' + String(e.stderr || e.message).slice(-420));
-    });
+    const selected = page
+      .waitForResponse(
+        (r) => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/file'),
+        {
+          timeout: 40000,
+        }
+      )
+      .catch(() => null);
+    const helper = (retry) =>
+      promisify(execFile)(
+        process.env.HEXU_TEST_PSH || 'pwsh.exe',
+        [
+          '-WindowStyle',
+          'Hidden',
+          '-NoProfile',
+          '-NonInteractive',
+          '-File',
+          path.join(ROOT, 'dev/verify-dialog.ps1'),
+        ],
+        {
+          windowsHide: true,
+          timeout: retry ? 7000 : 18000,
+          env: {
+            ...process.env,
+            HEXU_TEST_ROOT: home,
+            HEXU_TEST_PLAN: chosen,
+            HEXU_TEST_OWNER: String(processUnderTest.pid),
+            HEXU_RECHECK_ONLY: retry ? '1' : '0',
+          },
+        }
+      ).catch((e) => {
+        throw new Error('隔离窗口未能选择测试文件 ' + String(e.stderr || e.message).slice(-420));
+      });
     await tap('file');
     await visible('#working[open]');
     await helper(false);
-    for(let i=0;i<3;i++){
-      const response=await Promise.race([selected,new Promise(resolve=>setTimeout(()=>resolve(null),1200))]);
-      if(response){assert.ok(response.ok(),'文件选择被拒绝');break}
+    for (let i = 0; i < 3; i++) {
+      const response = await Promise.race([
+        selected,
+        new Promise((resolve) => setTimeout(() => resolve(null), 1200)),
+      ]);
+      if (response) {
+        assert.ok(response.ok(), '文件选择被拒绝');
+        break;
+      }
       await helper(true);
     }
-    assert.ok((await selected)?.ok(),'Windows 选择框一直没有返回选定文件');
+    assert.ok((await selected)?.ok(), 'Windows 选择框一直没有返回选定文件');
+    const current = (await (await selected).json()).filePath;
+    if (current !== chosen) {
+      await ready('.dashboard');
+      throw Error('测试文件选择与本次样例不符，停止发布。');
+    }
   } else await tap('file');
   await capture('N1-file', '.planrow');
   if (!exe) {
@@ -241,10 +266,46 @@ async function testOffice() {
   site.team();
   await tap('check');
   await capture('N5-teams', '.review');
+  if (await action('decide-first').count()) {
+    await tap('decide-first');
+    await capture('N5-impact', '#dialog[open]');
+    assert.match(await $('#dialog[open]').innerText(), /拆分|后续排程|排程影响/);
+    const afterSplit = page.waitForResponse((r) => r.url().endsWith('/preview'));
+    await tap('adopt');
+    const received = (await (await afterSplit).json()).preview;
+    assert.ok(
+      received && !received.counts.issue,
+      JSON.stringify(received?.items.filter((i) => i.kind === 'issue'))
+    );
+    await ready('.review');
+    if (received.schedule) {
+      await capture('N5-recalculated', '#schedule-block');
+      const scheduled = page.waitForResponse((r) => r.url().endsWith('/preview'));
+      await $('[data-act=schedule-choice][data-scope=skip]').click();
+      const decision = (await (await scheduled).json()).preview;
+      assert.equal(decision?.schedule?.choice, 'skip', JSON.stringify(decision?.schedule));
+      assert.ok(decision.canApply, JSON.stringify(decision.items.filter((i) => i.code)));
+      await ready('[data-scope=skip][aria-pressed=true]');
+    }
+    await ready('[data-act=commit]');
+  }
   await tap('commit');
   await capture('N6-feedback', '.receipt');
   assert.equal(site.tasks.length, 10);
+  const nextCheck = page.waitForResponse((r) => r.url().endsWith('/preview'));
   await tap('check');
+  const dateCheck = (await (await nextCheck).json()).preview;
+  await ready('.review');
+  if (dateCheck.schedule?.canPublish) {
+    const selected = page.waitForResponse((r) => r.url().endsWith('/preview') && r.ok());
+    await $('[data-act=schedule-choice][data-scope=project]').click();
+    await selected;
+    await ready('[data-act=confirm]');
+    await tap('confirm');
+    await tap('commit');
+    await ready('.receipt');
+    await tap('check');
+  }
   await visible('.empty');
   assert.ok((await page.locator('body').innerText()).includes('最新状态'));
   await nav('home');
@@ -357,6 +418,31 @@ async function runDemo() {
   await capture('26-feedback', '.receipt');
   await tap('check');
   await capture('27-clean', '.review .empty');
+  await nav('receipt');
+  await ready('.receipt');
+  await tap('advance');
+  await capture('28-people', '.decision');
+  assert.equal(await page.locator('.diffrow.decision').count(), 3);
+  await tap('decide-first');
+  for (const [i, side] of ['project', 'zentao', 'zentao'].entries()) {
+    await ready('.person-box');
+    assert.ok(await action('adopt').isDisabled());
+    await $('button[data-choice="' + side + '"]').click();
+    await capture('29-choice-' + i, '.person-box');
+    await tap('adopt');
+  }
+  await ready('[data-act=commit]');
+  await tap('commit');
+  await capture('30-owner-result', '.receipt');
+  await page.locator('.planrow[data-act=row]').filter({ hasText: '#106' }).first().click();
+  await capture('31-owner-row', '#dialog[open]');
+  assert.ok((await $('#dialog').innerText()).includes('实际完成人'));
+  await tap('close');
+  await save(() => tap('report'), path.join(home, 'people-report.html'));
+  const people = fs.readFileSync(path.join(home, 'people-report.html'), 'utf8');
+  assert.ok(people.includes('实际完成人') && people.includes('xu') && !people.includes(site.password));
+  await tap('check');
+  await capture('32-clean', '.review .empty');
   await nav('receipt');
   await ready('.receipt');
   await tap('advance');

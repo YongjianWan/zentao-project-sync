@@ -103,6 +103,7 @@ export function showcase() {
       consumed: '0',
       progress: '0',
       assignedTo: b.assignedTo || '',
+      finishedBy: '',
       estStarted: b.estStarted || '',
       deadline: b.deadline || '',
       realStarted: '',
@@ -199,6 +200,31 @@ export function showcase() {
             },
             parent.id
           );
+        // 练习中用三条明细展示工时分母，父项 8 小时不再与明细相加。
+        Object.assign(parent, {
+          status: 'doing',
+          consumed: '8',
+          left: '8',
+          progress: '50',
+          realStarted: date(4) + ' 08:00:00',
+        });
+        Object.assign(byId('110'), {
+          status: 'done',
+          assignedTo: 'lin',
+          finishedBy: 'xu',
+          consumed: '4',
+          left: '0',
+          progress: '100',
+          realStarted: date(4) + ' 08:00:00',
+          finishedDate: date(4) + ' 12:00:00',
+        });
+        Object.assign(byId('111'), {
+          status: 'doing',
+          consumed: '4',
+          left: '4',
+          progress: '50',
+          realStarted: date(5) + ' 08:00:00',
+        });
         Object.assign(task(3), {
           status: 'doing',
           consumed: '3',
@@ -225,6 +251,9 @@ export function showcase() {
           progress: '100',
           finishedDate: date(8) + ' 16:00:00',
           assignedTo: 'closed',
+          finishedBy: 'xu',
+          closedBy: 'lin',
+          closedReason: 'done',
         });
       } else if (phase === 2) {
         if (!task(25)) throw new Error('请先同步补录任务。');
@@ -236,7 +265,26 @@ export function showcase() {
           realStarted: date(28) + ' 10:00:00',
           finishedDate: date(28) + ' 12:00:00',
           assignedTo: 'chen',
+          finishedBy: 'lin',
         });
+      } else if (phase === 3) {
+        if (get(25)?.status !== '已完成') throw new Error('请先同步紧急任务的工时。');
+        // 首次发布后经理没有同步。陈意将工作改派给许嘉，许嘉完成，林远关闭。
+        Object.assign(task(9), {
+          status: 'closed',
+          assignedTo: 'closed',
+          finishedBy: 'xu',
+          closedBy: 'lin',
+          closedReason: 'done',
+          consumed: '8',
+          left: '0',
+          progress: '100',
+          realStarted: date(18) + ' 08:00:00',
+          finishedDate: date(18) + ' 17:00:00',
+        });
+        task(5).assignedTo = 'chen';
+        get(6).owner = 'lin';
+        task(6).assignedTo = 'chen';
       } else throw new Error('已到最后一轮，可重新开始演示。');
       save(rows);
       phase++;

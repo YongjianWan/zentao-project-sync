@@ -3,6 +3,17 @@
  * 所有动作都从已校验的计划或可信父子链得出。前端只提交取舍，不提交写入载荷。
  */
 import { createHash } from 'node:crypto';
+import { ownerReview, initialChildOwner } from './owner-review.js';
+import { inspectProgress, nativeRow, closeTime } from './native-progress.js';
+import {
+  accountResolver,
+  attachResources,
+  configureRows,
+  isTaskGroup,
+  planTitle,
+  siteTitle,
+  deliveryValue,
+} from './plan-fields.js';
 
 const types = new Map([
   ['开发', 'devel'],
@@ -30,6 +41,8 @@ const titles = {
   finish: '计划完成日期',
   estimate: '预计工时',
   owner: '计划责任人',
+  native: 'Project 原生进度',
+  finishedBy: '实际完成人',
   status: '执行状态',
   assignee: '当前处理人',
   consumed: '已耗工时',
@@ -90,11 +103,11 @@ function validDates(start, finish, execution) {
   check(start <= finish, '合并后开始晚于完成，请核对两端日期。');
   check(
     !execution.begin || start >= execution.begin,
-    '开始日期早于执行开始日 ' + execution.begin + '，请检查阶段或日期。',
+    '开始日期早于执行开始日 ' + execution.begin + '，请检查阶段或日期。'
   );
   check(
     !execution.end || execution.end === '长期' || finish <= execution.end,
-    '完成日期晚于执行结束日 ' + execution.end + '，请检查阶段或日期。',
+    '完成日期晚于执行结束日 ' + execution.end + '，请检查阶段或日期。'
   );
 }
 function verifyEstimate(value) {
@@ -113,7 +126,11 @@ export function executionFields(task) {
   if (progress == null || progress === '') {
     const total = consumed + left;
     progress =
-      task.status === 'done' || (task.status === 'closed' && task.finishedDate)
+      !left &&
+      (task.status === 'done' ||
+        (task.status === 'closed' &&
+          task.finishedDate &&
+          !['cancel', 'canceled', 'cancelled'].includes(task.closedReason)))
         ? 100
         : total
           ? Math.min(left > 0 ? 99 : 100, Math.round((consumed * 100) / total))
@@ -126,7 +143,7 @@ export function executionFields(task) {
     instant(realStarted) &&
       instant(finishedDate) &&
       (!realStarted || !finishedDate || finishedDate >= realStarted),
-    '禅道实际起止日期异常，请核对执行记录。',
+    '禅道实际起止日期异常，请核对执行记录。'
   );
   const assignee = task.assignedTo === 'closed' ? '' : task.assignedTo;
   check(text(assignee) && assignee.length <= 255, '禅道处理人不可识别，请核对任务详情。');
@@ -195,14 +212,14 @@ function index({ rows, base, current, executions, mapping }) {
       (!stage.begin || day(stage.begin)) &&
         (!stage.end || stage.end === '长期' || day(stage.end)) &&
         (!stage.begin || !stage.end || stage.begin <= stage.end),
-      '执行日期异常，请核对禅道。',
+      '执行日期异常，请核对禅道。'
     );
     stages.set(id, stage);
   }
   for (const row of rows) {
     check(
       record(row) && (row.id == null || row.id === '' || positiveId(row.id)),
-      '任务或编号格式异常，请恢复正确版本。',
+      '任务或编号格式异常，请恢复正确版本。'
     );
     const { uid } = row,
       id = idOf(row),
@@ -210,14 +227,14 @@ function index({ rows, base, current, executions, mapping }) {
       parent = row.parentUid ?? 0;
     check(
       Number.isSafeInteger(uid) && uid > 0 && !local.has(uid),
-      'Project 任务 UID 缺失或重复，请恢复正确版本。',
+      'Project 任务 UID 缺失或重复，请恢复正确版本。'
     );
     check(
       Number.isSafeInteger(level) &&
         level > 0 &&
         level <= 128 &&
         (level === 1 ? parent === 0 : !!parent && order[level - 2] === parent && local.get(parent)?.summary),
-      'Project 任务层级异常，请检查「' + row.name + '」的上级任务。',
+      'Project 任务层级异常，请检查「' + row.name + '」的上级任务。'
     );
     order.length = level;
     order[level - 1] = uid;
@@ -226,7 +243,7 @@ function index({ rows, base, current, executions, mapping }) {
     if (!id && !row.key && !row.stamp) continue;
     check(
       positiveId(id) && !linked.has(id) && text(row.key) && row.key.trim() && !keys.has(row.key),
-      '「' + row.name + '」的系统标识缺失或重复，请勿复制已绑定任务的编号。',
+      '「' + row.name + '」的系统标识缺失或重复，请勿复制已绑定任务的编号。'
     );
     const ref = base.bindings[id];
     check(
@@ -236,11 +253,11 @@ function index({ rows, base, current, executions, mapping }) {
         idOf(ref.remote) === id &&
         idOf(ref.local) === id &&
         ref.local.key === row.key,
-      '任务 #' + id + ' 与同步记录不匹配，请恢复原任务编号、主计划及其交接记录。',
+      '任务 #' + id + ' 与同步记录不匹配，请恢复原任务编号、主计划及其交接记录。'
     );
     check(
       text(base.stamp) && base.stamp.trim() && row.stamp === base.stamp && ref.local.stamp === base.stamp,
-      '任务 #' + id + ' 来自其他同步版本，请使用上次同步成功的主计划。',
+      '任务 #' + id + ' 来自其他同步版本，请使用上次同步成功的主计划。'
     );
     linked.set(id, row);
     keys.add(row.key);
@@ -251,7 +268,7 @@ function index({ rows, base, current, executions, mapping }) {
   for (const task of current) {
     check(
       record(task) && positiveId(task.id) && positiveId(task.execution),
-      '禅道任务或执行编号异常，请刷新完整列表。',
+      '禅道任务或执行编号异常，请刷新完整列表。'
     );
     const id = idOf(task);
     check(positiveId(id) && !remote.has(id), '禅道任务编号异常或重复，请刷新完整列表。');
@@ -301,21 +318,21 @@ function requireWritable(stage) {
 }
 
 /** 同名只用于拦截误建，不参与身份推断。 */
-function collisions(rows, current, destination) {
+function collisions(rows, current, destination, enhanced) {
   const index = new Map();
   for (const task of current) index.set(nameKey(task.execution, task.name), '#' + idOf(task));
   const count = new Map();
   for (const row of rows) {
-    if (idOf(row)) index.set(nameKey(destination(row), row.name), '#' + idOf(row));
-    if (idOf(row) || isLocal(row)) continue;
-    const key = nameKey(destination(row), row.name);
+    if (idOf(row)) index.set(nameKey(destination(row), siteTitle(row)), '#' + idOf(row));
+    if (idOf(row) || (isLocal(row) && !isTaskGroup(row, enhanced))) continue;
+    const key = nameKey(destination(row), siteTitle(row));
     count.set(key, (count.get(key) ?? 0) + 1);
   }
   return (row) => {
-    const key = nameKey(destination(row), row.name);
+    const key = nameKey(destination(row), siteTitle(row));
     check(
       !index.has(key),
-      '该执行已有同名任务 ' + index.get(key) + '，请核实是否已发布。独立工作请使用可区分的任务名。',
+      '该执行已有同名任务 ' + index.get(key) + '，请核实是否已发布。独立工作请使用可区分的任务名。'
     );
     check(count.get(key) === 1, '同一执行内有多条同名新任务，请补充模块或阶段加以区分。');
   };
@@ -325,21 +342,64 @@ function planNew(ctx, row, out) {
   const { data, owner, unique } = ctx;
   const execution = data.destination(row),
     stage = data.stages.get(execution);
-  const entry = (kind, reason) => item(kind, row, reason, { execution });
-  if (isLocal(row)) {
+  let link;
+  const entry = (kind, reason) =>
+    item(kind, row, reason, {
+      execution,
+      ...(kind === 'create' && row.vendor && { vendor: row.vendor }),
+      ...(kind === 'create' && link && { parentUid: link.uid, parentId: idOf(link) }),
+    });
+  const group = isTaskGroup(row, ctx.enhanced);
+  if (isLocal(row) && !group) {
     out.items.push(
-      entry('local', (row.milestone ? '里程碑' : row.summary ? '阶段汇总' : '管理事项') + '仅保留在 Project。'),
+      entry(
+        'local',
+        (row.milestone ? '里程碑' : row.summary ? '阶段汇总' : '管理事项') + '仅保留在 Project。'
+      )
     );
     return;
   }
   let parent = data.local.get(row.parentUid);
   while (parent) {
+    if (ctx.enhanced && (idOf(parent) || isTaskGroup(parent, true))) {
+      check(
+        parent.uid === row.parentUid,
+        '已发布工作与子任务之间不能插入额外的汇总层。请将明细直接放在原父项下面。'
+      );
+      check(data.destination(parent) === execution, '父子任务必须归属同一执行。');
+      const id = idOf(parent);
+      if (id) {
+        const task = data.remote.get(id);
+        check(
+          task && !onHold(task.status) && !out.deferredIds.includes(id),
+          '父任务未核实，已暂停或结束，不能继续新增子项。'
+        );
+        check(!ctx.incoming.has(id), '两端同时增加子任务，请先核实禅道明细，防止重复拆分。');
+        check(!positiveId(task.parent), '当前禅道不支持在子任务下继续创建下级，请在原父项下整理明细。');
+        if (!data.children.has(id)) {
+          check(
+            !Number(task.consumed) && !task.realStarted && task.status === 'wait',
+            '父任务已有执行历史，请在禅道原任务下拆分并核实历史工时归属。'
+          );
+        }
+      } else {
+        const pending = out.creates.find((c) => c.uid === parent.uid);
+        check(pending && !pending.parentUid, '未能核实父行或超过禅道可创建的父子层级。');
+      }
+      link = parent;
+      break;
+    }
     if (idOf(parent)) {
       out.items.push(
-        item('issue', row, '请在禅道任务 #' + idOf(parent) + ' 下拆分，再同步回此处，避免重复创建独立任务。', {
-          execution,
-          parentId: idOf(parent),
-        }),
+        item(
+          'issue',
+          row,
+          '请在禅道任务 #' + idOf(parent) + ' 下拆分，再同步回此处，避免重复创建独立任务。',
+          {
+            execution,
+            parentId: idOf(parent),
+          }
+        )
       );
       return;
     }
@@ -349,6 +409,7 @@ function planNew(ctx, row, out) {
   data.verifyStage(row);
   requireWritable(stage);
   check(validName(row.name), '请填写有效的任务名称，长度不超过 255 个字符。');
+  check(validName(siteTitle(row)), '含外部单位的完整任务名称不能超过 255 个字符。');
   const type = typeOf(row.type);
   check(type, '请选择模板中的业务类型或填写站点支持的英文代号。');
   const assignedTo = owner(row.owner);
@@ -361,29 +422,41 @@ function planNew(ctx, row, out) {
       !row.realStarted &&
       !row.finishedDate &&
       [row.progress, row.consumed, row.left].every(
-        (v) => v == null || v === '' || (numeric(v) && Number(v) === 0),
+        (v) => v == null || v === '' || (numeric(v) && Number(v) === 0)
       ),
-    '新任务的禅道反馈列已有数据，请核对模板和原任务编号，勿复制历史绑定信息。',
+    '新任务的禅道反馈列已有数据，请核对模板和原任务编号，勿复制历史绑定信息。'
   );
   check(
     (row.actual == null || numeric(row.actual)) &&
       (row.percent == null || (numeric(row.percent) && row.percent <= 100)),
-    '请核对 Project 中的已用工时和完成百分比。',
+    '请核对 Project 中的已用工时和完成百分比。'
   );
   const body = {
     executionID: execution,
     type,
-    name: row.name,
+    name: siteTitle(row),
+    ...(link?.id ? { parent: String(link.id) } : {}),
     assignedTo,
     estStarted: row.start,
     deadline: row.finish,
     estimate: Number(row.estimate),
   };
-  out.creates.push({ uid: row.uid, body });
+  out.creates.push({
+    uid: row.uid,
+    body,
+    ...(link && { parentUid: link.uid }),
+    ...(group && { group: true }),
+  });
   out.items.push(
     entry(
       'create',
-      (chinese.get(type) ?? type) +
+      (group
+        ? '建立父任务 · '
+        : link
+          ? '挂到' + (link.id ? '#' + link.id : '「' + link.name + '」') + '下 · '
+          : '') +
+        (row.vendor ? row.vendor + ' · 内部跟进 · ' : '') +
+        (chinese.get(type) ?? type) +
         ' · ' +
         assignedTo +
         ' · ' +
@@ -391,12 +464,12 @@ function planNew(ctx, row, out) {
         ' 小时 · ' +
         row.start +
         ' 至 ' +
-        row.finish,
-    ),
+        row.finish
+    )
   );
   if (row.actual > 0 || row.percent > 0) {
     out.items.push(
-      entry('warning', '这是事后补录，原有实际工时和完成度保留在 Project。发布后请在禅道据实补报工时和状态。'),
+      entry('warning', '这是事后补录，原有实际工时和完成度保留在 Project。发布后请在禅道据实补报工时和状态。')
     );
   }
 }
@@ -444,6 +517,10 @@ function verifyBinding(ctx, row) {
     task = data.remote.get(id);
   const { local, remote } = base.bindings[id];
   check(task, '禅道未返回该任务。请检查可见范围和执行归属，不会删除或重建。');
+  check(
+    !local.schema31 || row.schema31,
+    '已绑定计划的 3.1 外部交付或资源列不完整，请恢复原有字段，防止把外部任务误识别为内部工作。'
+  );
   const stage = data.stages.get(data.destination(row));
   requireStage(stage);
   data.verifyStage(row);
@@ -451,39 +528,54 @@ function verifyBinding(ctx, row) {
   check(!missing, '已绑定子任务 #' + missing + ' 缺失或换了上级，暂不更新汇总，请核对权限和层级。');
   check(
     String(stage.id) === String(task.execution) && String(stage.id) === String(remote.execution),
-    '已绑定任务的执行发生变化，请恢复原阶段对应关系或核实禅道归属。',
+    '已绑定任务的执行发生变化，请恢复原阶段对应关系或核实禅道归属。'
   );
   check(
     !row.milestone && row.type !== '管理',
-    '已发布任务不能改作里程碑或管理事项，请保留原行并在禅道调整状态。',
+    '已发布任务不能改作里程碑或管理事项，请保留原行并在禅道调整状态。'
   );
   check(
     typeOf(row.type) && typeOf(local.type) === typeOf(row.type),
-    '已发布任务的业务类型发生变化，请恢复原类型后再核对。',
+    '已发布任务的业务类型发生变化，请恢复原类型后再核对。'
   );
   check(
     !task.type || typeOf(task.type) === typeOf(row.type),
-    '禅道与计划中的业务类型不符，请核查原任务身份和类型。',
+    '禅道与计划中的业务类型不符，请核查原任务身份和类型。'
   );
   const parent = parentOf(task);
   let localParent = data.local.get(row.parentUid);
   while (!parent && localParent && !idOf(localParent)) localParent = data.local.get(localParent.parentUid);
   check(
     parent === parentOf(remote) && parent === (localParent ? idOf(localParent) : ''),
-    '原任务的上级已变更，请核对两端父任务，助手不会自动改挂。',
+    '原任务的上级已变更，请核对两端父任务，助手不会自动改挂。'
   );
   if (parent) {
     check(
       String(data.remote.get(parent)?.execution) === String(task.execution),
-      '父任务不可见或不在同一执行，请核对父子任务归属。',
+      '父任务不可见或不在同一执行，请核对父子任务归属。'
     );
   }
   const children = data.children.get(id) ?? [];
   check(
     children.length || !(String(task.isParent) === '1' || String(task.parent) === '-1' || local.summary),
-    '禅道父任务缺少子任务，请核对完整列表、归属和权限。',
+    '禅道父任务缺少子任务，请核对完整列表、归属和权限。'
   );
-  check(!row.summary || local.summary, '原执行任务被手工改成汇总行。请在禅道原任务下拆分，保留主计划原行。');
+  if (row.summary && !local.summary) {
+    check(ctx.enhanced, '原执行任务被手工改成汇总行。请在禅道原任务下拆分，保留主计划原行。');
+    check(!ctx.incoming.has(id), '两端同时拆分了同一父任务。请先核实已产生的明细，不会按同名自动合并。');
+    check(!parent && !onHold(task.status), '已结束、暂停或属于下级的任务暂不能在主计划拆分。');
+    check(
+      !Number(local.actual) && !Number(remote.consumed) && !Number(task.consumed) && !task.realStarted,
+      '原任务已有实际工时，请先在禅道原任务下拆分并核实历史归属。'
+    );
+    check(!row.nativeResources?.some((a) => a.actual > 0), '父任务存在已用资源工时，请先核实历史。');
+    check(
+      [...data.local.values()].some(
+        (c) => c.parentUid === row.uid && !c.milestone && c.type !== '管理' && !c.summary
+      ),
+      '原任务下没有可发布的明细，请保留原执行任务。'
+    );
+  }
   check(!local.summary || row.summary, '原汇总行已失去子任务，请恢复原层级。');
   return { task, local, remote, stage, children };
 }
@@ -516,21 +608,24 @@ function splitTotals(data, parent, stage) {
       check(!seen.has(id), '拆分存在重复或循环的任务关系，请核对父子编号。');
       check(
         !terminal(task.status) || terminal(child.status),
-        '父任务已结束，但子任务 #' + id + ' 仍在执行。请先在禅道核对状态。',
+        '父任务已结束，但子任务 #' + id + ' 仍在执行。请先在禅道核对状态。'
       );
       seen.add(id);
       check(
-        String(child.execution) === String(stage.id) && numeric(child.estimate) && numeric(child.consumed),
-        '子任务工时或执行归属未核实，请检查完整列表。',
+        String(child.execution) === String(stage.id) &&
+          numeric(child.estimate) &&
+          numeric(child.consumed) &&
+          numeric(child.left),
+        '子任务工时或执行归属未核实，请检查完整列表。'
       );
       check(
         day(child.estStarted) && day(child.deadline),
-        '请在禅道为子任务 #' + id + ' 补齐起止日期，再核对拆分。',
+        '请在禅道为子任务 #' + id + ' 补齐起止日期，再核对拆分。'
       );
       const existing = data.linked.get(id);
       check(
         !existing || existing.parentUid === data.linked.get(idOf(task))?.uid,
-        '已发布子任务 #' + id + ' 改挂到其他任务，请先恢复正确层级。',
+        '已发布子任务 #' + id + ' 改挂到其他任务，请先恢复正确层级。'
       );
       queue.push(child);
     }
@@ -539,11 +634,16 @@ function splitTotals(data, parent, stage) {
     (sum, child) => {
       sum.hours += Number(child.estimate);
       sum.consumed += Number(child.consumed);
+      if (child.status === 'cancel') sum.canceledHours += Number(child.consumed);
+      const canceled =
+        child.status === 'cancel' ||
+        (child.status === 'closed' && ['cancel', 'canceled', 'cancelled'].includes(child.closedReason));
+      if (!canceled) sum.left += Number(child.left);
       if (child.deadline > sum.last) sum.last = child.deadline;
       if (child.estStarted < sum.first) sum.first = child.estStarted;
       return sum;
     },
-    { hours: 0, consumed: 0, last: '', first: '9999-12-31' },
+    { hours: 0, consumed: 0, left: 0, canceledHours: 0, last: '', first: '9999-12-31' }
   );
 }
 
@@ -557,22 +657,30 @@ function splitRows(ctx, row, origin, review) {
     check(!(row.nativeAssignments > 1), '原任务含多项资源分配，请在 Project 核对后再拆分。');
     check(
       numeric(row.actual) && numeric(row.percent),
-      '无法核实 Project 原任务的实际工时或完成度，请先恢复完整计划。',
+      '无法核实 Project 原任务的实际工时或完成度，请先恢复完整计划。'
     );
-    check(
-      !(row.actual > 0 || row.percent > 0),
-      '原任务已有 Project 实际工时或进度。请先核对历史，避免拆分时丢失或重复。',
-    );
+    if (row.actual > 0 || row.percent > 0) {
+      check(
+        nativeRow(row) &&
+          row.nativeAssignments === 0 &&
+          row.actual > 0 &&
+          row.actualStart &&
+          !row.actualFinish &&
+          row.percent < 100,
+        '原任务已有 Project 实际工时或进度。请核对资源和历史，避免拆分时丢失或重复。'
+      );
+    }
     check(
       row.start === local.start && row.finish === local.finish && equals(row.estimate, local.estimate),
-      '拆分时原任务的工时或排期也被改动。请先恢复原承诺日期和工时，核对拆分后再调整子任务。',
+      '拆分时原任务的工时或排期也被改动。请先恢复原承诺日期和工时，核对拆分后再调整子任务。'
     );
   }
   check(
     !terminal(remote.status) || !terminal(task.status),
-    '原任务已结束，请先确认禅道中的拆分记录及任务状态。',
+    '原任务已结束，请先确认禅道中的拆分记录及任务状态。'
   );
-  const additions = [];
+  const additions = [],
+    risks = [];
   // 传给 Office 的子行只指定父禅道编号；原生 UID 由 Project 保存时分配。
   for (const { task: child, depth } of group.slice().sort((a, b) => a.depth - b.depth)) {
     check(row.level + depth <= 128, '拆分后层级超过 Project 允许范围，请减少层级。');
@@ -581,18 +689,30 @@ function splitRows(ctx, row, origin, review) {
     const summary = ctx.data.children.has(idOf(child));
     check(
       summary || String(child.isParent) !== '1',
-      '子任务 #' + idOf(child) + ' 的下级不可见，请核对后再同步。',
+      '子任务 #' + idOf(child) + ' 的下级不可见，请核对后再同步。'
     );
     const feedback = executionFields(child);
+    const person = initialChildOwner({ task: child, resolve: ctx.owner });
+    if (person.warning && !summary) risks.push('#' + child.id + ' ' + person.warning);
+    const progress = !summary && nativeRow(row) ? inspectProgress(null, child) : {};
+    check(!progress.issue, '#' + child.id + ' ' + progress.issue);
+    // 新子行没有可保留的原生历史。若无法如实反映工时，整组待核实，防止汇总缺项。
+    check(!progress.protect, '#' + child.id + ' ' + progress.protect);
     additions.push({
       uid: 0,
       parentUid: ctx.data.linked.get(parentId)?.uid ?? 0,
       parentId,
       level: row.level + depth,
-      name: child.name,
+      name: planTitle(row, child.name),
+      ...(row.schema31 && {
+        schema31: true,
+        vendor: row.vendor || '',
+        vendorHours: 0,
+        vendorProgress: row.vendor ? deliveryValue(child, null) : null,
+      }),
       start: child.estStarted,
       finish: child.deadline,
-      owner: terminal(child.status) ? '' : feedback.assignee,
+      owner: summary ? '' : person.owner,
       type: chinese.get(child.type) ?? child.type,
       estimate: Number(child.estimate),
       summary,
@@ -604,26 +724,65 @@ function splitRows(ctx, row, origin, review) {
       notes: '',
       actual: 0,
       percent: 0,
+      ...(progress.target ? { native: progress.target } : {}),
     });
   }
-  const before = Number(remote.consumed),
-    risks = [];
-  const { hours, consumed, first, last } = splitTotals(ctx.data, task, stage);
+  const before = Number(remote.consumed);
+  const { hours, consumed, canceledHours, left, first, last } = splitTotals(ctx.data, task, stage);
   check(
     numeric(remote.consumed) && consumed + 0.00005 >= before,
-    '子任务已耗工时少于原任务历史，请在禅道核实工时归属。',
+    '子任务已耗工时少于原任务历史，请在禅道核实工时归属。'
   );
-  check(equals(consumed, task.consumed), '禅道父任务与最末级子任务的已耗工时不一致，请核对完整记录后再拆分。');
+  check(
+    equals(consumed, task.consumed) || (canceledHours && equals(consumed - canceledHours, task.consumed)),
+    '禅道父任务与最末级子任务的已耗工时不一致，请核对完整记录后再拆分。'
+  );
+  check(
+    equals(left, task.left),
+    '禅道父任务与明细的有效剩余工时不一致，可能缺少子项，请核对权限及取消记录。'
+  );
+  if (!row.summary && row.actual > 0) {
+    const firstStart = additions
+      .filter((c) => !c.summary && c.consumed > 0)
+      .map((c) => c.realStarted)
+      .filter(Boolean)
+      .sort()[0];
+    check(
+      consumed + 0.00005 >= row.actual && closeTime(row.actualStart, firstStart),
+      '拆分前的 Project 实际开始或已耗无法从子任务核实。请先核对历史，避免遗漏或重复。'
+    );
+    risks.push(
+      'Project 原有 ' +
+        row.actual +
+        ' 小时，请确认子任务总计 ' +
+        consumed +
+        ' 小时已完整包含这段历史，父任务仅按子项汇总'
+    );
+  }
   if (!row.summary && row.nativeAssignments === 1)
     risks.push('父行的 Project 资源分配将调为 0，保留计划负责人和原估算，避免重复计时');
   if (before > 0) risks.push('已记录 ' + before + ' 小时，请核实历史消耗只归入一处');
+  for (const { task: t } of group) {
+    if (String(t.parent) === id && t.name === task.name && Number(t.consumed) > 0 && group.length > 1)
+      risks.push(
+        '同名子任务 #' +
+          t.id +
+          ' 承接了 ' +
+          Number(t.consumed) +
+          ' 小时历史，还剩 ' +
+          Number(t.left) +
+          ' 小时。按编号保留后，明细共估算 ' +
+          hours +
+          ' 小时、剩余 ' +
+          left +
+          ' 小时。若剩余已分给其他子项，请本次跳过，在禅道核减重叠安排后重新检查'
+      );
+  }
   if (!equals(hours, row.estimate))
     risks.push('预计工时由 ' + row.estimate + ' 变为 ' + Number(hours.toFixed(4)) + ' 小时');
   if (last !== row.finish) risks.push('最晚完成日由 ' + row.finish + ' 变为 ' + last);
   if (first < row.start) risks.push('子任务比原计划更早开始');
   if (first > row.start) risks.push('最早开始日由 ' + row.start + ' 顺延到 ' + first);
-  if (group.some(({ task: t }) => !terminal(t.status) && !t.assignedTo))
-    risks.push('仍有子任务未指派，责任人将留空');
   if (risks.length) {
     review.warn('split', '拆分为 ' + children.length + ' 项。' + risks.join('，') + '。请核对后续排期。', [
       children,
@@ -644,7 +803,10 @@ function decisions(ctx, row) {
     const code = idOf(row) + '.' + field + '.' + fingerprint([row.key, row.stamp, reason, values]);
     const value = has(ctx.choices, code) ? ctx.choices[code] : '';
     if (value === 'skip') skipped = true;
-    else if (kind === 'warning' ? value === 'accept' : ['project', 'zentao'].includes(value)) return value;
+    else if (
+      kind === 'warning' ? value === 'accept' : (extra.options || ['project', 'zentao']).includes(value)
+    )
+      return value;
     pending.push(item(kind, row, reason, { field, code, execution: ctx.data.destination(row), ...extra }));
     return '';
   }
@@ -652,6 +814,31 @@ function decisions(ctx, row) {
     conflict(field, project, zentao, base) {
       const extra = { project, zentao, base };
       return choose('conflict', field, titles[field] + '在两端都有变化，请选择保留的值。', extra, extra);
+    },
+    person(person, local, remote, task, feedback) {
+      const extra = {
+        project: row.owner,
+        zentao: person.candidate,
+        base: local.owner,
+        projectAction: person.projectAction,
+        options: person.options,
+        source: person.source,
+        status: feedback.status,
+        assignee: feedback.assignee,
+        finishedBy: task.finishedBy || '',
+        closedBy: task.closedBy || '',
+        evidence: task.ownerEvidence || '',
+        finishedDate: feedback.finishedDate,
+      };
+      return choose('conflict', 'owner', person.reason, extra, [
+        extra,
+        task.status,
+        task.assignedDate,
+        remote.assignedTo,
+        remote.finishedBy,
+        remote.finishedDate,
+        task.closedReason,
+      ]);
     },
     warn(field, reason, values) {
       return choose('warning', field, reason, {}, values);
@@ -673,21 +860,31 @@ function linkedTask(ctx, row, out) {
   const { stage, task, local, remote, children } = origin;
   const uid = row.uid,
     id = idOf(row),
-    summary = !!children.length;
+    summary = !!children.length || (ctx.enhanced && row.summary);
   const review = decisions(ctx, row);
   const feedback = executionFields(task);
+  if (children.length && row.summary && !ctx.incoming.has(id)) {
+    // 既有父项同样可能漏回一条未开始的子项。取消和取消后关闭时禅道对历史已耗的汇总有区别。
+    const totals = splitTotals(ctx.data, task, stage);
+    check(
+      equals(totals.left, task.left) &&
+        (equals(totals.consumed, task.consumed) ||
+          (totals.canceledHours && equals(totals.consumed - totals.canceledHours, task.consumed))),
+      '禅道汇总与已有明细的工时不一致。请检查子任务是否完整、已取消或无权查看。'
+    );
+  }
   check(
-    numeric(remote.consumed) && feedback.consumed + 0.00005 >= Number(remote.consumed),
-    '禅道已耗工时小于上次记录，请先核实历史工时，暂不覆盖主计划。',
+    numeric(remote.consumed) && (summary || feedback.consumed + 0.00005 >= Number(remote.consumed)),
+    '禅道已耗工时小于上次记录，请先核实历史工时，暂不覆盖主计划。'
   );
   const reopened = terminal(remote.status) && !terminal(task.status);
   check(
     !remote.realStarted || feedback.realStarted,
-    '禅道未返回原实际开始时间，请核实执行记录，避免清空历史。',
+    '禅道未返回原实际开始时间，请核实执行记录，避免清空历史。'
   );
   check(
     !remote.finishedDate || feedback.finishedDate || reopened,
-    '禅道未返回原实际完成时间，请核实执行记录，避免清空历史。',
+    '禅道未返回原实际完成时间，请核实执行记录，避免清空历史。'
   );
   const additions = splitRows(ctx, row, origin, review);
   const body = {},
@@ -706,24 +903,55 @@ function linkedTask(ctx, row, out) {
     });
   }
   const changed = (field, project, zentao, reason) => {
-    body[planFields[field] ?? 'assignedTo'] = project;
+    body[planFields[field] ?? 'assignedTo'] = field === 'name' ? siteTitle(row, project) : project;
     add('push', field, reason, { project, zentao });
   };
+  if (additions.length && !row.summary && row.actual > 0) fields.native = { splitConfirmed: true };
   for (const [field, remoteKey] of Object.entries(planFields)) {
     // 汇总行的预计工时是原始承诺，日程由子行计算。不能把汇总重算推成计划变更。
     if (summary && field !== 'name') continue;
     const project = row[field],
-      raw = task[remoteKey];
+      raw = field === 'name' ? planTitle(row, task.name) : task[remoteKey];
     const localEdit = !equals(project, local[field]),
-      siteEdit = !equals(raw, remote[remoteKey]);
+      siteEdit = !equals(task[remoteKey], remote[remoteKey]);
     if (!localEdit && !siteEdit) continue;
+    const deferredDate = ctx.base.bindings[id]?.schedule;
+    if (
+      !siteEdit &&
+      deferredDate?.fields?.includes(field) &&
+      deferredDate.after?.[field] === project &&
+      !immutable
+    ) {
+      // 上次明确选择「仅接收」的日期另行核对，即便仍超出执行范围也要继续显示。
+      continue;
+    }
+    if (
+      row.schema31 &&
+      immutable &&
+      siteEdit &&
+      !localEdit &&
+      ['start', 'finish'].includes(field) &&
+      (task.status === 'done' || task.status === 'closed') &&
+      day(raw)
+    ) {
+      const key = field === 'start' ? 'planStart' : 'planFinish';
+      fields[key] = raw;
+      add('pull', field, '只更新禅道预计日期记录，保留真实开工与完成时间。', {
+        project: row[key],
+        zentao: raw,
+      });
+      continue;
+    }
     // 允许终态执行反馈独立回流，不让暂缓的计划修改随其他任务的提交而消失。
     if (immutable && !equals(project, raw)) {
       hold(field, project, raw);
       continue;
     }
     if (field === 'name')
-      check(validName(project) && validName(raw), '两端任务名称须有效且不超过 255 个字符。');
+      check(
+        validName(project) && validName(siteTitle(row, project)) && validName(raw),
+        '两端任务名称须有效且不超过 255 个字符。'
+      );
     else if (field === 'estimate') {
       // 禅道已有子任务可能原来未估算（0），允许在两端之一补齐，不能传播新的空值。
       check(numeric(project) && numeric(raw), '请核实两端预计工时，缺失值不会作为零填入。');
@@ -743,27 +971,117 @@ function linkedTask(ctx, row, out) {
           : 'project';
     if (side === 'project') changed(field, project, zentao, '将' + titles[field] + '更新至禅道。');
     if (side === 'zentao') {
+      if (row.schema31 && field === 'start' && (row.actualStart || feedback.realStarted)) {
+        fields.planStart = zentao;
+        add('pull', field, '保留真实开始时间，更新禅道原预计开始记录。', { project: row.planStart, zentao });
+        continue;
+      }
       fields[field] = zentao;
       add('pull', field, '将' + titles[field] + '更新至主计划。', { project, zentao });
     }
   }
-  if (!summary && row.owner !== local.owner && immutable) {
-    hold('owner', row.owner, feedback.assignee);
-  } else if (!summary && row.owner !== local.owner) {
-    const account = ctx.owner(row.owner);
-    let previous;
-    try {
-      previous = ctx.owner(local.owner);
-    } catch (e) {
-      if (!(e instanceof RuleError)) throw e;
-    } // 原账号已离职时，仍允许改给有效人员。
-    if (account === feedback.assignee || account === previous) agree = true;
-    else if (remote.assignedTo !== task.assignedTo) {
-      const side = review.conflict('owner', account, feedback.assignee, local.owner);
-      if (side === 'project') changed('owner', account, feedback.assignee, '按新计划责任人改派禅道任务。');
-      // 选择禅道保留其当前处理人，计划责任人是独立的管理字段。
-      if (side === 'zentao') agree = true;
-    } else changed('owner', account, feedback.assignee, '按新计划责任人改派禅道任务。');
+  const known =
+    local.resourceAccount && local.owner === row.owner && local.resourceAccount === row.resourceAccount;
+  const stable = known && !local.ownerOverride && row.schema31 && local.owner !== local.resourceAccount;
+  const input = {
+    row: stable ? { ...row, owner: local.resourceAccount } : row,
+    local: stable ? { ...local, owner: local.resourceAccount } : local,
+    task,
+    remote,
+    summary,
+    resolve: ctx.owner,
+    writable: !immutable,
+  };
+  let person = ownerReview(input),
+    selected;
+  if (person.action === 'review') {
+    selected = review.person(person, local, remote, task, feedback);
+    if (selected) person = ownerReview({ ...input, choice: selected });
+  }
+  check(person.action !== 'issue', person.reason);
+  if (person.action === 'push') changed('owner', person.to, feedback.assignee, person.reason);
+  if (person.action === 'pull') {
+    fields.owner = person.to;
+    add('pull', 'owner', person.reason, { project: row.owner, zentao: person.to, source: person.source });
+  }
+  if (person.action === 'ack') {
+    agree = true;
+    if (selected) add('record', 'owner', person.reason, { project: row.owner, zentao: person.candidate });
+  }
+  if (
+    !summary &&
+    task.finishedBy &&
+    person.source === 'finishedBy' &&
+    task.ownerEvidence !== 'uncertain' &&
+    !['cancel', 'canceled', 'cancelled'].includes(task.closedReason) &&
+    ['done', 'closed'].includes(task.status) &&
+    (remote.finishedBy !== task.finishedBy ||
+      remote.finishedDate !== task.finishedDate ||
+      task.ownerEvidence !== remote.ownerEvidence)
+  ) {
+    add(
+      'record',
+      'finishedBy',
+      (task.ownerEvidence === 'history' ? '根据禅道完成动作' : '根据禅道完成人字段') +
+        '记录实际完成人 ' +
+        task.finishedBy +
+        '，不向禅道改派。',
+      { zentao: task.finishedBy }
+    );
+    agree = true;
+  }
+  if (!summary && nativeRow(row)) {
+    // 22.2 在未开工任务更新估算时同步重置剩余。已开工任务则不随估算改动。
+    const recalc = body.estimate !== undefined && task.status === 'wait' && !feedback.consumed;
+    if (recalc) feedback.left = body.estimate;
+    let n = inspectProgress(row, recalc ? { ...task, left: body.estimate } : task, local, remote);
+    if (row.schema31 && n.target && Number(n.target.consumed) > 0 && row.resourceAccount) {
+      const done = ['done', 'closed'].includes(task.status) && task.finishedDate;
+      const chosen = fields.owner || row.resourceAccount;
+      const operator = done ? task.finishedBy : task.assignedTo;
+      // 改派和关单不会转移已有资源的实际工时。当前处理人也不能证明全部历史属于他。
+      const uncertain = done && (!operator || task.ownerEvidence === 'uncertain');
+      const multiple =
+        operator && (operator !== chosen || (row.actual > 0 && row.resourceAccount !== operator));
+      if (uncertain || multiple) {
+        n = {
+          protect:
+            '已保留原生资源工时。禅道已耗 ' +
+            feedback.consumed +
+            ' 小时仍回传到执行列，请先核实工时归属，避免把不同人员的投入归给同一个人。',
+        };
+      }
+    }
+    check(!n.issue, n.issue);
+    if (n.review && review.warn('native', n.review, [row, task, local]) === 'accept' && n.protect)
+      agree = true;
+    if (n.protect) add('warning', 'native', n.protect);
+    if (
+      task.status === 'closed' &&
+      feedback.left > 0 &&
+      !feedback.finishedDate &&
+      !['cancel', 'canceled', 'cancelled'].includes(task.closedReason) &&
+      (task.status !== remote.status || task.left !== remote.left)
+    )
+      add(
+        'warning',
+        'native',
+        '任务虽已关闭，仍剩 ' + feedback.left + ' 小时且无完成时间。保留部分进度，请核实是否需要激活。'
+      );
+    if (n.target) {
+      fields.native = n.target;
+      add(
+        'pull',
+        'native',
+        n.target.left !== feedback.left
+          ? '任务取消。保留禅道原剩余 ' + feedback.left + ' 小时，原生剩余归零，不标记为完成。'
+          : '把累计已耗、剩余和真实时刻写入原生明细，由 Project 计算进度。',
+        {
+          project: row.actual + ' / ' + row.remaining + ' h',
+          zentao: n.target.consumed + ' / ' + n.target.left + ' h',
+        }
+      );
+    }
   }
   if ('assignedTo' in body) feedback.assignee = body.assignedTo;
   if (reopened && Object.keys(body).length) {
@@ -785,7 +1103,7 @@ function linkedTask(ctx, row, out) {
       field === 'assignee' && body.assignedTo
         ? '改派后同步当前处理人。'
         : '按禅道记录刷新' + titles[field] + '。',
-      { project: row[field] ?? '', zentao },
+      { project: row[field] ?? '', zentao }
     );
   }
   if (!review.finish(out)) return;
@@ -801,16 +1119,128 @@ function linkedTask(ctx, row, out) {
       item('split', child, '回到父任务 #' + child.parentId + ' 下，不另建独立任务。', {
         parentId: child.parentId,
         execution: String(stage.id),
-      }),
+      })
     );
   }
   if (!items.length)
     items.push(
       item('same', row, agree ? '两端修改一致，仅更新核对记录。' : '与上次核对一致。', {
         execution: String(stage.id),
-      }),
+      })
     );
   out.items.push(...items);
+}
+
+// 用户暂缓一条拆分明细时，其父项不能提前推进成已全部同步，兄弟行也不能使同一棵树半新半旧。
+function holdRelated(out, data) {
+  // 尚未做出选择时整批本就不可提交，不能把待确认误报为用户已跳过。
+  if (out.blocked || !out.deferredIds.length) return;
+  const related = new Set(out.deferredIds),
+    queue = [...related];
+  for (let i = 0; i < queue.length; i++) {
+    const key = queue[i],
+      row = data.linked.get(key);
+    if (!row) continue;
+    const parent = data.local.get(row.parentUid);
+    const ids = [...(data.children.get(key) || []).map(idOf)];
+    if (parent?.id) ids.push(String(parent.id));
+    for (const id of ids)
+      if (data.linked.has(id) && !related.has(id)) {
+        related.add(id);
+        queue.push(id);
+      }
+  }
+  const rest = new Set([...related].filter((id) => !out.deferredIds.includes(id)));
+  if (!rest.size) return;
+  const hidden = new Set(related);
+  for (const a of out.additions) if (hidden.has(a.parentId)) hidden.add(a.id);
+  const changed = new Set(
+    out.updates
+      .map((u) => idOf(data.local.get(u.uid)))
+      .concat(
+        out.pushes.map((u) => u.id),
+        out.additions.map((a) => a.parentId),
+        out.acknowledged
+      )
+  );
+  out.items = out.items.filter(
+    (i) => i.code || i.kind === 'issue' || !hidden.has(i.id) || (i.kind === 'same' && !changed.has(i.id))
+  );
+  out.updates = out.updates.filter((u) => !related.has(idOf(data.local.get(u.uid))));
+  out.pushes = out.pushes.filter((u) => !related.has(u.id));
+  out.additions = out.additions.filter((a) => !hidden.has(a.id));
+  out.heldFields = out.heldFields.filter((a) => !related.has(a.id));
+  out.acknowledged = out.acknowledged.filter((id) => !related.has(id));
+  for (const id of rest) {
+    out.deferredIds.push(id);
+    if (changed.has(id))
+      out.items.push(
+        item(
+          'issue',
+          data.linked.get(id),
+          '同一拆分任务中有明细暂缓，本组一起保留上次记录，避免父子进度不一致。'
+        )
+      );
+  }
+}
+
+// 只有整组的编号、阶段、历史和成员都明确后，才允许把本地明细发布到父任务下。
+function verifyOutgoing(ctx, out, rows) {
+  const created = new Map(out.creates.map((c) => [c.uid, c]));
+  const linked = ctx.data.linked;
+  const byParent = new Map();
+  for (const row of rows) {
+    const children = byParent.get(row.parentUid) || [];
+    children.push(row);
+    byParent.set(row.parentUid, children);
+  }
+  for (const p of rows) {
+    if (!p.summary || !isTaskGroup(p, true)) continue;
+    const children = (byParent.get(p.uid) || []).filter((r) => !r.milestone && r.type !== '管理');
+    const fresh = children.filter((r) => !r.id);
+    const previous = ctx.base.bindings[p.id]?.local;
+    if (!fresh.length && (!p.id || previous?.summary)) {
+      if (!p.id) {
+        out.blocked = true;
+        out.items.push(item('issue', p, '请在业务父任务下添加可指派明细，或者将该行改为普通阶段。'));
+      }
+      continue;
+    }
+    const valid =
+      (!p.id ? created.has(p.uid) : linked.has(p.id) && !out.deferredIds.includes(p.id)) &&
+      fresh.length &&
+      fresh.every((r) => created.get(r.uid)?.parentUid === p.uid) &&
+      !children.some((r) => r.id && out.deferredIds.includes(r.id)) &&
+      !ctx.incoming.has(p.id);
+    if (!valid) {
+      out.blocked = true;
+      out.items.push(
+        item('issue', p, '父任务下有未能核实的明细，整组保留，不能改为独立任务。请先修正下级或核实原父项。')
+      );
+      continue;
+    }
+    const sum = children.reduce((a, c) => a + Number(c.estimate), 0);
+    if (p.id && (!previous?.summary || fresh.length)) {
+      const prior = Number(ctx.base.bindings[p.id]?.remote?.estimate);
+      const detail = fresh.map((r) => created.get(r.uid).body);
+      const message =
+        '将在 #' +
+        p.id +
+        ' 下新增 ' +
+        fresh.length +
+        ' 条明细。原估算 ' +
+        prior +
+        ' 小时，明细合计 ' +
+        Number(sum.toFixed(4)) +
+        ' 小时。父编号保留，只汇总子任务工时。';
+      const code = 'tx.children.' + fingerprint([p.id, p.stamp, detail, sum, prior]);
+      const review = !equals(sum, prior) && ctx.choices[code] !== 'accept';
+      if (review) out.blocked = true;
+      out.items.push(
+        item(review ? 'warning' : 'record', p, message, { field: 'split', ...(review && { code }) })
+      );
+    }
+  }
 }
 
 export function evaluate({
@@ -821,8 +1251,15 @@ export function evaluate({
   users = [],
   mapping = {},
   choices = {},
+  protocol = 30,
+  manager = '',
+  site = '',
+  resources,
 } = {}) {
   const out = empty();
+  const original = rows;
+  const enhanced = protocol >= 31 || (Array.isArray(rows) && rows.some((r) => r?.schema31));
+  let setup;
   let data;
   try {
     check(
@@ -833,9 +1270,14 @@ export function evaluate({
         record(base?.bindings) &&
         record(mapping) &&
         record(choices),
-      '缺少完整计划或同步记录，请重新选择主计划。',
+      '缺少完整计划或同步记录，请重新选择主计划。'
     );
     data = index({ rows, base, current, executions, mapping });
+    if (enhanced) {
+      rows = rows.map((r) => ({ ...r }));
+      setup = configureRows({ rows, base, users, manager, enabled: true });
+      data = index({ rows, base, current, executions, mapping });
+    }
   } catch (e) {
     if (!(e instanceof RuleError)) throw e;
     out.blocked = true;
@@ -846,12 +1288,22 @@ export function evaluate({
     base,
     data,
     choices,
-    owner: directory(users),
-    unique: collisions(rows, current, data.destination),
+    enhanced,
+    owner: enhanced
+      ? ((resolve) => (value) => {
+          try {
+            return resolve(value);
+          } catch (e) {
+            throw new RuleError(e.message);
+          }
+        })(accountResolver(users))
+      : directory(users),
+    unique: collisions(rows, current, data.destination, enhanced),
     incoming: incoming(data, out),
   };
   for (const row of rows) {
     try {
+      if (setup?.errors.has(row.uid)) throw new RuleError(setup.errors.get(row.uid));
       if (idOf(row)) linkedTask(ctx, row, out);
       else planNew(ctx, row, out);
     } catch (e) {
@@ -859,6 +1311,11 @@ export function evaluate({
       if (idOf(row)) out.deferredIds.push(idOf(row));
       out.items.push(item('issue', row, e.message, { execution: data.destination(row) }));
     }
+  }
+  holdRelated(out, data);
+  if (enhanced) {
+    verifyOutgoing(ctx, out, rows);
+    if (!out.blocked) attachResources({ site, users }, original, rows, current, base, out, resources);
   }
   return out;
 }

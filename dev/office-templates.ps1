@@ -5,7 +5,8 @@ $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 if ($args.Count -or !(Test-Path -LiteralPath '.\scripts\office-bridge.ps1')) { throw '请在仓库根目录运行，不能传递文件路径。' }
 if (Get-Process -Name WINPROJ -ErrorAction SilentlyContinue) { throw '请先保存并退出 Project。' }
-$directory = Join-Path (Get-Location) ('dist\office-qa\templates-' + [guid]::NewGuid().ToString('N'))
+$directory = Join-Path (Get-Location) ('..\film\v3\qa\office31\templates-' + [guid]::NewGuid().ToString('N'))
+$directory = [IO.Path]::GetFullPath($directory)
 [void][IO.Directory]::CreateDirectory($directory)
 $directory
 $m = [Type]::Missing
@@ -19,7 +20,9 @@ function Initialize-PlanTable($Plan) {
         @(188743731,'禅道编号'), @(188743734,'合序标识'), @(188743737,'合序批次'),
         @(188743740,'业务类型'), @(188743743,'计划负责人'), @(188743746,'执行状态'),
         @(188743747,'当前处理人'), @(188743748,'禅道实际开始'), @(188743749,'禅道实际完成'),
-        @(188743767,'估算小时'), @(188743768,'已耗小时'), @(188743769,'剩余小时'), @(188743770,'执行进度')
+        @(188743767,'估算小时'), @(188743768,'已耗小时'), @(188743769,'剩余小时'), @(188743770,'执行进度'),
+        @(188744006,'外部单位'), @(188744007,'交付进度'), @(188743986,'外部估算小时'), @(205521140,'合序人员标识'),
+        @(188744008,'禅道预计开始'), @(188744009,'禅道截止'), @(188744010,'交期核对')
     )
     foreach ($entry in $spec) {
         if (!$app.CustomFieldRename($entry[0],$entry[1])) { throw ('无法创建自定义列 ' + $entry[1]) }
@@ -37,12 +40,22 @@ function Initialize-PlanTable($Plan) {
     $columns.Item(2).Field = 188743885
     $columns.Item(2).Width = 3
     $layout = @(
-        @(188743694,0,30,'任务名称'), @(188743740,1,10,'业务类型'), @(188743743,1,12,'计划负责人'),
-        @(188744965,1,13,'计划开始'), @(188744966,1,13,'计划完成'), @(188743767,1,10,'估算 (h)'),
-        @(188743727,1,10,'前置任务'), @(188743731,1,12,'禅道 ID'), @(188743746,1,12,'执行状态'),
+        @(188743694,0,29,'任务名称'), @(188743740,1,10,'业务类型'), @(188743729,0,21,'内部执行或跟进人'),
+        @(188744965,1,13,'当前开始'), @(188744966,1,13,'当前完成'), @(188743767,1,12,'内部估算 (h)'),
+        @(188744010,0,28,'上次交期核对 (自然日)'),
+        @(188743727,1,10,'前置任务'), @(188744006,0,16,'外部单位'), @(188743986,1,12,'外部估算 (h)'),
+        @(188744007,1,13,'交付进度 (%)'), @(188743743,1,14,'计划负责人账号'),
+        @(188743731,1,12,'禅道 ID'), @(188743746,1,12,'执行状态'),
         @(188743747,1,13,'当前处理人'), @(188743768,1,11,'已耗 (h)'), @(188743769,1,11,'剩余 (h)'),
-        @(188743770,1,11,'进度 (%)'), @(188743748,1,24,'实际开始'), @(188743749,1,24,'实际完成'),
-        @(188744960,1,10,'模式'), @(188744967,2,11,'工期')
+        @(188743770,1,13,'内部进度 (%)'),
+        @(188744008,1,15,'禅道预计开始'), @(188744009,1,15,'禅道截止'),
+        @(188743748,1,24,'禅道实际开始'), @(188743749,1,24,'禅道实际完成'),
+        @(188744960,1,10,'模式'), @(188744967,2,11,'工期'),
+        @(188743680,2,13,'工时'), @(188743682,2,13,'实际工时'), @(188743684,2,13,'剩余工时'),
+        @(188743713,2,14,'工时完成率'), @(188743712,2,14,'工期完成率'),
+        @(188743721,1,15,'原生实际开始'), @(188743722,1,15,'原生实际完成'),
+        @(188744979,1,15,'基准开始'), @(188744980,1,15,'基准完成'), @(188743681,2,13,'基准工时'),
+        @(188743726,2,13,'完成时间差'), @(188743683,2,13,'工时差异')
     )
     foreach ($entry in $layout) { [void]$columns.Add($entry[0],$entry[1],$entry[2],$entry[3],$entry[1]) }
     $table.DateFormat = 20
@@ -70,15 +83,18 @@ function Add-PlanRow([string]$Name, [int]$Level, [string]$Kind, [string]$Owner, 
     if ($Kind -eq '阶段') {
         $row.Manual = $false
     } else {
-        $row.Manual = $true
+        $row.Manual = $false
         if ($Predecessors) { $row.Predecessors = $Predecessors }
         if ($Kind -eq '里程碑') {
             $row.Duration = 0
-            $row.Start = [datetime]::new(2027,1,$First,17,0,0)
+            $row.Start = [datetime]::new(2027,1,$First,8,0,0)
             $row.Milestone = $true
         } else {
-            $row.Start = [datetime]::new(2027,1,$First,8,0,0)
-            $row.Finish = [datetime]::new(2027,1,$Last,17,0,0)
+            $start = [datetime]::new(2027,1,$First,8,0,0)
+            $finish = [datetime]::new(2027,1,$Last,17,0,0)
+            $row.Duration = [int]$app.DateDifference($start,$finish,$plan.Calendar)
+            if ($row.Start -ne $start) { $row.Start = $start }
+            if ($row.Start -ne $start -or $row.Finish -ne $finish) { throw ('示例日历异常 ' + $Name) }
             $row.Text4 = $Kind
             $row.Text5 = $Owner
             $row.Number1 = $Estimate
@@ -107,8 +123,10 @@ function Add-SampleRows() {
 }
 
 $app = New-Object -ComObject MSProject.Application
+$own = $false
 try {
-    $app.Visible = $false
+    if ($app.Visible -or $app.Projects.Count) { throw '检测到现有 Project 窗口。' }
+    $own = $true
     $app.DisplayAlerts = $false
     $app.AutomationSecurity = 3
     foreach ($sample in @($false,$true)) {
@@ -119,8 +137,10 @@ try {
         $plan.RemoveFileProperties = $true
         $plan.Title = if ($sample) { '星港服务平台 · 项目计划（示例）' } else { '工程技术项目计划' }
         $plan.Author = '合序'
-        $plan.ProjectNotes = '请先另存为自己的主计划。在任务名称、业务类型、计划负责人、日期和估算小时中填入真实信息。汇总任务、管理事项、里程碑留在 Project。禅道 ID、状态、当前处理人、实际与剩余工时等由合序自动维护。'
-        $plan.NewTasksCreatedAsManual = $true
+        $plan.ProjectNotes = '使用合序编制主计划时，请从资源列选择内部执行或跟进人，填写业务类型、日期和内部总工时。外部交付另填单位、外部估算及独立的交付进度。离线编制时可先填计划负责人账号。禅道 ID、执行状态与工时反馈由合序维护。'
+        $plan.NewTasksCreatedAsManual = $false
+        $plan.DefaultTaskType = 1
+        $plan.DefaultEffortDriven = $false
         $plan.ManuallyScheduledTasksAutoRespectLinks = $false
         if ($sample) { $plan.ProjectStart = [datetime]::new(2027,1,4,8,0,0) }
         Initialize-PlanTable $plan
@@ -148,7 +168,18 @@ try {
         if (!$app.FileOpenEx($path,$true,$m,$m,$m,$m,$true,$m,$m,'MSProject.mpp',$m,4)) { throw 'MPP 重开失败' }
         $plan = $app.ActiveProject
         if ($plan.Tasks.Count -ne $(if ($sample) {14} else {0})) { throw '任务数量不符' }
-        if ($plan.TaskTables.Item($plan.CurrentTable).TableFields.Count -lt 19) { throw '列数不符' }
+        $verified=$plan.TaskTables.Item($plan.CurrentTable).TableFields
+        if ($verified.Count -ne 38) { throw ('列数不符 ' + $verified.Count) }
+        if ($plan.NewTasksCreatedAsManual -or [int]$plan.DefaultTaskType -ne 1 -or $plan.DefaultEffortDriven) {
+            throw '未保存自动排程、固定工期与非投入驱动。'
+        }
+        foreach ($field in @(188743729,188744006,188743986,188744007,188744008,188744009,188744010)) {
+            if (@($verified | Where-Object { [int]$_.Field -eq $field }).Count -ne 1) {throw ('缺少新列 '+$field)}
+        }
+        # 手动计划支持的表将 BaselineStart/Finish 显示为原生 BaselineStartText/FinishText。
+        foreach($field in @(188743680,188743682,188743684,188743713,188743712,188743721,188743722,188744979,188744980,188743681,188743726,188743683)) {
+            if (@($verified | Where-Object { [int]$_.Field -eq $field }).Count -ne 1) {throw ('缺少原生列 '+$field)}
+        }
         if ($app.CustomFieldValueListGetItem(188743740,0,9) -ne '管理') { throw '类型列表缺项' }
         if ($sample -and ([string]$plan.Tasks.Item(4).Text4 -ne '开发' -or [string]$plan.Tasks.Item(6).Predecessors -ne '4,5')) { throw '示例关系异常' }
         "$baseName   $($plan.Tasks.Count) 行   $($plan.CurrentTable)   $($plan.TaskTables.Item($plan.CurrentTable).TableFields.Count) 列"
@@ -167,5 +198,9 @@ try {
     "Failure: $($_.Exception.Message) $($_.ScriptStackTrace)"
     throw
 } finally {
-    try { [void]$app.Quit(0) } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($app) }
+    try {
+        if ($own -and !$app.Visible -and $app.Projects.Count -le 1) {
+            if ($app.Projects.Count -eq 0 -or $app.ActiveProject.Name -eq $plan.Name) { [void]$app.Quit(0) }
+        }
+    } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($app) }
 }

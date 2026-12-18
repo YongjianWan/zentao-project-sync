@@ -70,6 +70,9 @@ export async function localZen() {
       realStarted: '2027-01-18 09:00:00',
       finishedDate: '2027-01-19 16:30:00',
       assignedTo: 'closed',
+      finishedBy: 'lin',
+      closedBy: 'chen',
+      closedReason: 'done',
     });
     tasks[2].name = '完善登录页的错误提示';
   };
@@ -98,12 +101,23 @@ export async function localZen() {
     if (site.fault === 'delay') await new Promise((r) => setTimeout(r, 350));
     if (api === '/projects') return send({ projects: site.empty ? [] : projects });
     if (api === '/executions') return send({ executions });
+    const team = /^\/(projects|executions)\/(\d+)\/team$/.exec(api);
+    if (team) {
+      const kind = team[1].slice(0, -1),
+        root = team[2];
+      return send({
+        [kind + 'ID']: root,
+        recTotal: 3,
+        canBeChanged: true,
+        teamMembers: ['lin', 'chen', 'xu'].map((account) => ({ type: kind, root, account })),
+      });
+    }
     if (api === '/users')
       return send({
         users: [
-          { account: 'lin', realname: '林远' },
-          { account: 'chen', realname: '陈意' },
-          { account: 'xu', realname: '许嘉' },
+          { account: 'lin', realname: '林远', type: 'inside', deleted: '0' },
+          { account: 'chen', realname: '陈意', type: 'inside', deleted: '0' },
+          { account: 'xu', realname: '许嘉', type: 'inside', deleted: '0' },
         ],
       });
     const list = /^\/executions\/(\d+)\/tasks$/.exec(api);

@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 
 const SIG = Buffer.from('d0cf11e0a1b11ae1', 'hex');
-const scriptHash = '39f87d4f92b59b0d7fe2509d8365385c332953d0366e2a04dc166b12db7b2672';
+const scriptHash = 'f801e1d2e268b8ca521c007d3dc60563487789c652ea458bc3d387d7e452c6f3';
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 const textKeys = new Set([
   'name',
@@ -23,8 +23,10 @@ const textKeys = new Set([
   'assignee',
   'realStarted',
   'finishedDate',
+  'vendor',
+  'resourceAccount',
 ]);
-const amounts = new Set(['estimate', 'consumed', 'left', 'progress']);
+const amounts = new Set(['estimate', 'consumed', 'left', 'progress', 'vendorHours']);
 const calendar = new Set(['start', 'finish']);
 const native = new Set([
   'uid',
@@ -36,6 +38,7 @@ const native = new Set([
   'notes',
   'actual',
   'percent',
+  'schema31',
 ]);
 const positive = (value) =>
   typeof value === 'string' && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
@@ -50,16 +53,176 @@ function validDay(s) {
     new Date(s).toISOString().slice(0, 10) === s
   );
 }
+const hTolerance = 1 / 120 + 1e-8;
+const near = (a, b) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= hTolerance;
+const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const wall = (s) =>
+  typeof s === 'string' &&
+  /^\d{4}-\d\d-\d\d (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(s) &&
+  validDay(s.slice(0, 10));
+const seconds = (s) => Date.parse(s.replace(' ', 'T') + 'Z') / 1000;
+const sameMoment = (a, b) => (!a && !b) || (wall(a) && wall(b) && Math.abs(seconds(a) - seconds(b)) <= 5);
+function validateNative(value, newRow) {
+  guard(value && typeof value === 'object' && !Array.isArray(value), '原生进度资料缺失。');
+  if (value.splitConfirmed === true) {
+    guard(!newRow && Object.keys(value).length === 1, '拆分核实仅适用于原任务。');
+    return;
+  }
+  const { consumed, left, status, realStarted, finishedDate, closedReason } = value;
+  guard(
+    Object.keys(value).every((k) =>
+      [
+        'consumed',
+        'left',
+        'status',
+        'realStarted',
+        'finishedDate',
+        'closedReason',
+        'historyConfirmed',
+      ].includes(k)
+    ),
+    '原生更新仅接受禅道执行数据，禁止直接写百分比或汇总工时。'
+  );
+  if (has(value, 'historyConfirmed'))
+    guard(!newRow && value.historyConfirmed === true, '历史时刻调整须经明确核对且仅适用于已有任务。');
+  guard(['wait', 'doing', 'pause', 'done', 'cancel', 'closed'].includes(status), '禅道执行状态无效。');
+  guard(
+    [consumed, left].every(
+      (n) => Number.isFinite(n) && n >= 0 && Number.isSafeInteger(Math.round(n * 60000))
+    ),
+    '实际或剩余工时无效。'
+  );
+  guard(realStarted === '' || wall(realStarted), '缺少准确的实际开始时刻。请在禅道核实原始记录。');
+  guard(finishedDate === '' || wall(finishedDate), '缺少准确的实际完成时刻。请在禅道核实原始记录。');
+  if (closedReason != null)
+    guard(typeof closedReason === 'string' && closedReason.length <= 64, '关闭原因格式无效。');
+  const canceled =
+    status === 'cancel' ||
+    (status === 'closed' && ['cancel', 'canceled', 'cancelled'].includes(closedReason));
+  const done = status === 'done' || (status === 'closed' && !!finishedDate && !canceled);
+  if (status === 'closed')
+    guard(canceled || (done && (!closedReason || closedReason === 'done')), '关闭记录缺少有效完成依据。');
+  if (canceled)
+    guard(!finishedDate && consumed === 0 && left === 0, '已取消任务无法无损重现，不得自动标记为完成。');
+  if (status === 'wait')
+    guard(!consumed && !realStarted && !finishedDate, '待开始任务不能包含实际执行记录。');
+  // 禅道 22.2 的未开始任务取消后再激活，状态可能已是进行中，实际开始仍为空。
+  // 仅在未报工且还有剩余工作时允许恢复剩余，不能据此创建一个实际开始时刻。
+  if (consumed > 0 || done || (['doing', 'pause'].includes(status) && left === 0))
+    guard(realStarted, '请先核实实际开始时刻，不能用计划时间补齐。');
+  if (done)
+    guard(
+      left === 0 &&
+        finishedDate &&
+        realStarted < finishedDate &&
+        !['cancel', 'canceled', 'cancelled'].includes(closedReason),
+      '实际完成日期、关闭原因与剩余工时存在冲突。'
+    );
+  else
+    guard(
+      !finishedDate && (left > 0 || consumed === 0),
+      '不能将已耗且剩余为零的未完成任务自动标记为完成，请核对禅道状态及真实时刻。'
+    );
+}
+function verifyNative(row, target) {
+  if (!target) return;
+  const note = '任务 UID ' + row.uid + '「' + row.name + '」';
+  if (target.splitConfirmed) {
+    guard(row.summary, note + '的拆分未生成汇总行。');
+    return;
+  }
+  guard(!row.summary && !row.milestone && row.active, note + '重算后不再是活动执行明细，已停止。');
+  guard(
+    near(row.actual, target.consumed) &&
+      near(row.remaining, target.left) &&
+      near(row.work, target.consumed + target.left),
+    note + '的原生工时在重算后与禅道不符，请检查资源分配。'
+  );
+  guard(
+    sameMoment(row.actualStart, target.realStarted) && sameMoment(row.actualFinish, target.finishedDate),
+    note + '的实际时刻被 Project 调整，请核对资源日历、排期或实际记录。'
+  );
+  if (target.finishedDate)
+    guard(
+      row.percent === 100 && (target.consumed === 0 || row.workPercent === 100),
+      note + '的完成记录未能在 Project 中复现。'
+    );
+  else
+    guard(
+      row.percent < 100 && row.workPercent < 100,
+      note + '被 Project 重算为完成，原始执行记录未确认完成，请检查剩余工时。'
+    );
+  if (row.work > 0) {
+    const fraction = (100 * row.actual) / row.work;
+    guard(
+      Math.abs(row.workPercent - fraction) <= 1.01,
+      note + '的原生工时完成率与实际投入不符，请核对分配记录。'
+    );
+  }
+}
+
+function verifyDirectory(directory) {
+  guard(
+    directory && typeof directory.siteKey === 'string' && /^[0-9a-f]{64}$/.test(directory.siteKey),
+    '人员目录缺少有效的禅道站点指纹。'
+  );
+  guard(Array.isArray(directory.users) && directory.users.length, '未获得可用的内部人员目录。');
+  const seen = new Set();
+  const users = directory.users.map((user) => {
+    const { account, realname = '' } = user || {};
+    guard(
+      typeof account === 'string' &&
+        account &&
+        account === account.trim() &&
+        account.length <= 180 &&
+        !/[\x00-\x1f\x7f,;|[\]\u202a-\u202e\u2066-\u2069]/.test(account) &&
+        account.toLowerCase() !== 'closed',
+      '人员目录中有无效账号，无法写入 Project 资源表。'
+    );
+    guard(
+      typeof realname === 'string' &&
+        realname.length <= 255 &&
+        !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(realname),
+      '人员目录中的姓名无效。'
+    );
+    guard(!seen.has(account.toLowerCase()), '人员目录中有重复或仅大小写不同的账号，请先核实。');
+    seen.add(account.toLowerCase());
+    // 仅将人名、账号和站点摘要交给 Project，不传递 /users 的其余字段。
+    return { account, realname: realname.trim() };
+  });
+  return { users, siteKey: directory.siteKey };
+}
 function verifyPatch(patch, newRow) {
   guard(patch && typeof patch === 'object' && !Array.isArray(patch), '计划更新参数无效。');
+  if (has(patch, 'releaseSummary'))
+    guard(
+      !newRow && patch.releaseSummary === true && !patch.resourceAccount && !patch.native,
+      '释放父项分配仅适用于已核实的汇总行，不能同时改派或写入明细进度。'
+    );
   for (const [key, value] of Object.entries(patch)) {
     if (newRow && native.has(key)) continue;
+    if (key === 'releaseSummary') continue;
+    if (key === 'planStart' || key === 'planFinish') {
+      guard(value === '' || validDay(value), '禅道预计日期必须为空或有效的 yyyy-MM-dd 日期。');
+      continue;
+    }
+    if (key === 'vendorProgress') {
+      guard(
+        value === null || (Number.isFinite(value) && value >= 0 && value <= 100),
+        '外部交付进度必须为空或 0 到 100。'
+      );
+      continue;
+    }
+    if (key === 'native') {
+      validateNative(value, newRow);
+      continue;
+    }
     if (textKeys.has(key)) {
       guard(
         typeof value === 'string' && value.length <= 255 && !/[\x00-\x1f\x7f]/.test(value),
         '任务名称或文本列超过 255 个字符，或包含无效控制字符。'
       );
-      if (['name', 'key', 'stamp', 'type', 'id'].includes(key))
+      if (['name', 'key', 'stamp', 'type', 'id', 'resourceAccount'].includes(key))
         guard(value.trim(), '不能清空任务名称、业务类型或绑定编号。');
       if (key === 'id') guard(positive(value), '禅道任务 ID 必须为正整数。');
     } else if (amounts.has(key)) {
@@ -86,12 +249,14 @@ function verifyPatch(patch, newRow) {
     );
   }
 }
-function verifyChanges({ updates, additions }) {
+function verifyChanges({ updates, additions, directory }) {
   guard(Array.isArray(updates) && Array.isArray(additions), '计划变更清单无效。');
   const seen = new Set(),
     ids = new Set(),
     keys = new Set();
-  function identity({ id, key }) {
+  const people = new Set(directory?.users?.map((person) => person.account));
+  function identity({ id, key, resourceAccount }) {
+    if (resourceAccount) guard(people.has(resourceAccount), '分配的账号不在本次核实的站点人员目录中。');
     if (id != null) {
       guard(!ids.has(id), '同一禅道任务编号不能重复绑定。');
       ids.add(id);
@@ -174,6 +339,16 @@ function callOffice(payload) {
     'powershell.exe'
   );
   const source = bridgeSource();
+  // Windows 进程命令行存在 32767 字符限制。仅从本次隔离目录加载逐字节复核的静态脚本，
+  // 启动命令没有文件名、账号或计划字段的插值。严格在校验后的同一字节数组上执行。
+  fs.writeFileSync(path.join(path.dirname(payload.file), 'bridge.ps1'), source, { flag: 'wx', mode: 0o600 });
+  const bootstrap = [
+    "$ErrorActionPreference='Stop'",
+    "$b=[IO.File]::ReadAllBytes([IO.Path]::Combine([Environment]::CurrentDirectory,'bridge.ps1'))",
+    "$h=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-','')",
+    "if ($h -ne '" + scriptHash + "') { throw 'Office bridge checksum mismatch' }",
+    '. ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($b)))',
+  ].join(';');
   const data = JSON.stringify(payload);
   // 只传递 Office 进程需要的系统环境。不要把访问令牌或站点口令传给子进程。
   const env = Object.fromEntries(
@@ -187,7 +362,7 @@ function callOffice(payload) {
   return new Promise((resolve, reject) => {
     const child = execFile(
       binary,
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-STA', '-Command', source],
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-STA', '-Command', bootstrap],
       {
         windowsHide: true,
         encoding: 'utf8',
@@ -214,14 +389,22 @@ function callOffice(payload) {
         }
         if (!value?.ok || !Array.isArray(value.rows))
           return reject(new Error(value?.error || '未收到完整的 Project 结果，请重试。'));
-        resolve({ rows: value.rows, version: value.version });
+        resolve({
+          rows: value.rows,
+          version: value.version,
+          projectSummary: value.projectSummary,
+          schema31: value.schema31,
+          resources: value.resources,
+          ...(value.priorRows && { priorRows: value.priorRows }),
+          ...(value.priorResources && { priorResources: value.priorResources }),
+        });
       }
     );
     child.stdin.on('error', () => {}); // 启动失败时 stdin 会先于退出事件关闭，由回调统一报错。
     child.stdin.end(data, 'utf8');
   });
 }
-function verifyResult(before, after, edits) {
+function verifyResult(before, after, edits, resources, priorResources) {
   const byId = new Map(),
     byKey = new Set(),
     byUid = new Map();
@@ -237,7 +420,9 @@ function verifyResult(before, after, edits) {
     byKey.add(row.key);
   }
   const compare = (row, fields) => {
+    verifyNative(row, fields.native);
     for (const [key, value] of Object.entries(fields)) {
+      if (key === 'native' || key === 'releaseSummary' || (fields.native && calendar.has(key))) continue;
       if (native.has(key) || (row.summary && calendar.has(key))) continue;
       guard(
         amounts.has(key) ? Math.abs(row[key] - value) < 0.00005 : row[key] === value,
@@ -256,10 +441,117 @@ function verifyResult(before, after, edits) {
     guard(row && parent?.summary && row.parentUid === parent.uid, '子任务层级复核失败。');
     compare(row, added);
   }
+  if (edits.directory) {
+    const managed = new Map(resources.filter((r) => r.managed).map((r) => [r.account, r]));
+    for (const { account } of edits.directory.users)
+      guard(
+        managed.get(account)?.siteKey === edits.directory.siteKey,
+        '保存后人员账号无法按站点核实，主计划未替换。'
+      );
+  }
+  const directory = new Map(resources.map((r) => [r.uid, r]));
+  for (const old of priorResources || []) {
+    const current = directory.get(old.uid);
+    guard(
+      current &&
+        current.account === old.account &&
+        current.siteKey === old.siteKey &&
+        current.maxUnits === old.maxUnits &&
+        current.calendar === old.calendar &&
+        (current.name === old.name || (old.managed && edits.directory)),
+      '原资源的标识、名称、最大单位或个人日历发生了意外变化。'
+    );
+  }
   if (before) {
     guard(before.length + edits.additions.length === after.length, '副本保存后任务总数不符。');
+    const intended = new Map(edits.updates.map((e) => [e.uid, e.fields]));
     for (const prior of before) {
       const current = byUid.get(prior.uid);
+      const change = intended.get(prior.uid) || {};
+      const label = '任务 UID ' + prior.uid + '「' + prior.name + '」';
+      guard(current, label + '保存后丢失。');
+      for (const key of [
+        'baselineWork',
+        'baselineStart',
+        'baselineFinish',
+        'calendar',
+        'active',
+        'manual',
+        'schema31',
+      ]) {
+        guard(current[key] === prior[key], label + '的比较基准、日历或排程模式发生了额外变化。');
+      }
+      for (const key of [
+        'vendor',
+        'vendorProgress',
+        'vendorHours',
+        'planStart',
+        'planFinish',
+        'id',
+        'key',
+        'stamp',
+        'ownerText',
+      ]) {
+        if (!has(change, key === 'ownerText' ? 'owner' : key))
+          guard(current[key] === prior[key], label + '原有业务字段发生额外变化。');
+      }
+      if (change.releaseSummary || (!prior.summary && current.summary && prior.nativeAssignments === 1)) {
+        const children = after.filter((r) => r.parentUid === prior.uid);
+        guard(
+          current.summary &&
+            children.length &&
+            current.nativeResources.every((a) => near(a.work, 0) && near(a.actual, 0) && near(a.units, 0)) &&
+            ['work', 'actual', 'remaining'].every((k) =>
+              near(
+                children.reduce((s, r) => s + r[k], 0),
+                current[k]
+              )
+            ),
+          label + '没有正确汇总直接子项或父项仍在重复计算工时，请检查历史分配。'
+        );
+      }
+      for (const previous of prior.nativeResources) {
+        const a = current.nativeResources.find((r) => r.assignmentUid === previous.assignmentUid);
+        guard(
+          a &&
+            a.baselineStart === previous.baselineStart &&
+            a.baselineFinish === previous.baselineFinish &&
+            near(a.baselineWork, previous.baselineWork),
+          label + '的资源分配编号或比较基准发生变化。'
+        );
+      }
+      const allocations = (r) => r.nativeResources.map((a) => [a.uid, a.assignmentUid]);
+      guard(
+        change.resourceAccount
+          ? current.nativeAssignments === 1 && current.resourceAccount === change.resourceAccount
+          : JSON.stringify(allocations(current)) === JSON.stringify(allocations(prior)),
+        label + '的原生资源分配发生了额外变化。'
+      );
+      if (!change.native && !current.summary) {
+        guard(
+          near(prior.actual, current.actual) &&
+            sameMoment(prior.actualStart, current.actualStart) &&
+            sameMoment(prior.actualFinish, current.actualFinish),
+          label + '的原有实际日期或工时发生变化。'
+        );
+        if (prior.vendor && current.vendor && !change.resourceAccount && (change.start || change.finish))
+          guard(
+            near(prior.remaining, current.remaining) &&
+              (change.start ||
+                (prior.constraintType === current.constraintType &&
+                  prior.constraintDate === current.constraintDate)),
+            label + '的外部交付期调整影响了内部跟进工时或约束，请核对资源和排期。'
+          );
+        if (!has(change, 'start') && !has(change, 'finish') && !change.resourceAccount) {
+          guard(
+            near(prior.remaining, current.remaining) &&
+              prior.percent === current.percent &&
+              prior.workPercent === current.workPercent &&
+              JSON.stringify(prior.nativeResources) === JSON.stringify(current.nativeResources),
+            label + '的原有进度或资源分配发生变化。'
+          );
+        }
+      }
       guard(
         current &&
           current.parentUid === prior.parentUid &&
@@ -273,7 +565,7 @@ function verifyResult(before, after, edits) {
 }
 let lastRead;
 let busy = false;
-async function operate(file, target, edits) {
+async function operate(file, target, edits, trial = false) {
   guard(!busy, 'Project 正在处理另一份计划，请稍后重试。');
   busy = true;
   let dir;
@@ -282,18 +574,32 @@ async function operate(file, target, edits) {
     const digest = hash(source);
     const before = lastRead?.digest === digest ? lastRead.result : null;
     // 预览、选取冲突来源、重新核对可能连续读取同一个文件。只有逐字节相同时才复用。
-    if (!target && before) {
+    if (!target && !trial && before) {
       await assertReady();
       return structuredClone(before);
     }
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hexu-office-'));
     const working = path.join(dir, 'working.mpp');
     fs.writeFileSync(working, source, { flag: 'wx', mode: 0o600 });
-    const result = await callOffice({ file: working, write: !!target, ...edits });
+    const write = !!target || trial;
+    const { priorRows, priorResources, ...result } = await callOffice({
+      file: working,
+      write,
+      includePrior: write && !before,
+      ...edits,
+    });
     guard(hash(input(file)) === digest, '处理期间主计划文件发生变化，请重新检查。');
     let finalDigest = digest;
-    if (target) {
-      verifyResult(before?.rows, result.rows, edits);
+    if (target || trial) {
+      guard(before?.rows || Array.isArray(priorRows), '没有原件记录，不能验证保存结果。');
+      verifyResult(
+        before?.rows || priorRows,
+        result.rows,
+        edits,
+        result.resources,
+        before?.resources || priorResources
+      );
+      if (trial) return result;
       const output = input(working);
       finalDigest = hash(output);
       fs.writeFileSync(target, output, { flag: 'wx', mode: 0o600 });
@@ -315,7 +621,10 @@ async function operate(file, target, edits) {
   } finally {
     busy = false;
     if (dir) {
-      // 只清理本次创建的单个隔离文件和空目录。绝不递归清理传入路径。
+      // 只清理本轮写入的两个隔离文件和空目录。
+      try {
+        fs.unlinkSync(path.join(dir, 'bridge.ps1'));
+      } catch {}
       try {
         fs.unlinkSync(path.join(dir, 'working.mpp'));
       } catch {}
@@ -352,11 +661,35 @@ export async function assertReady() {
 export async function readPlan(file) {
   return operate(canonical(file));
 }
-export async function writePlan(source, target, { updates = [], additions = [] } = {}) {
+// 预演与实际保存使用同一 COM 代码。预演返回重开后的真实值，不改主计划、缓存或绑定记录。
+export async function previewPlan(source, { updates = [], additions = [], directory } = {}) {
+  const edits = structuredClone({ updates, additions });
+  if (directory != null) edits.directory = verifyDirectory(directory);
+  for (const t of edits.additions) {
+    if (!t.stamp) t.stamp = 'preview';
+    if (!t.key) t.key = 'preview-' + t.id;
+  }
+  verifyChanges(edits);
+  return operate(canonical(source), null, edits, true);
+}
+export async function writePlan(source, target, { updates = [], additions = [], directory } = {}) {
   const file = canonical(source),
     out = canonical(target);
   guard(file.toLowerCase() !== out.toLowerCase() && !fs.existsSync(out), '目标 MPP 已存在，不能覆盖原件。');
   const edits = structuredClone({ updates, additions });
+  if (directory != null) edits.directory = verifyDirectory(directory);
   verifyChanges(edits);
   return operate(file, out, edits);
+}
+
+export async function prepareTemplate(source, target, directory) {
+  const file = canonical(source),
+    out = canonical(target);
+  guard(file.toLowerCase() !== out.toLowerCase() && !fs.existsSync(out), '目标 MPP 已存在，不能覆盖原件。');
+  return operate(file, out, {
+    updates: [],
+    additions: [],
+    directory: verifyDirectory(directory),
+    prepare: true,
+  });
 }
