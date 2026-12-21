@@ -44,13 +44,17 @@ try {
   await call('select', { projectId: '7' });
   await call('file', {});
   const { rows } = await call('inspect', {});
-  const mapping = Object.fromEntries(
-    rows.filter((t) => t.level === 1).map((r, i) => [r.uid, String(21 + i)])
-  );
+  const mapping = Object.fromEntries(rows.filter((t) => t.level === 1).map((r, i) => [r.uid, String(21 + i)]));
   const first = (await call('preview', { mapping })).preview;
   assert.equal(first.counts.create, 8, JSON.stringify(first.items));
   assert.equal(mock.tasks.length, 0);
-  const publish = async (p) => {
+  const publish = async (p, choices = {}) => {
+    if (p.items.some((i) => i.code && i.field === 'impact')) {
+      const impact = p.items.find((i) => i.code && i.field === 'impact');
+      assert.ok(p.impact.risks > 0 && p.impact.changes.length);
+      p = (await call('preview', { choices: { ...choices, [impact.code]: 'accept' } })).preview;
+    }
+    assert.ok(p.canApply, JSON.stringify(p.items));
     const { result } = await call('commit', { token: p.token, confirm: true });
     const next = (await call('preview', {})).preview;
     assert.equal(next.canApply, false, JSON.stringify(next.items));
@@ -96,7 +100,7 @@ try {
   assert.equal(pick.project, '2027-01-11');
   const plan = (await call('preview', { choices: { [pick.code]: 'project' } })).preview;
   assert.ok(plan.items.some((it) => it.kind === 'warning' && it.reason.includes('补录')));
-  const outcome = await publish(plan);
+  const outcome = await publish(plan, { [pick.code]: 'project' });
   assert.equal(mock.tasks[2].deadline, '2027-01-11');
   assert.equal(mock.tasks[2].name, '优化登录异常提示与重试');
   assert.equal(outcome.rows.find((r) => r.uid === 5).id, '803');

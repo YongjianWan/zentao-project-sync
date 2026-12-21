@@ -66,6 +66,50 @@ export function validLocalFile(file, ext = '.mpp') {
 
 export const desktop = {
   available: () => !!projectApp(),
+  async savePlan() {
+    let stdout;
+    try {
+      ({ stdout } = await ps(`
+      Add-Type -AssemblyName System.Windows.Forms
+      $win=New-Object System.Windows.Forms.Form
+      $win.TopMost=$true
+      $win.ShowInTaskbar=$false
+      $win.Opacity=0
+      $dlg=New-Object System.Windows.Forms.SaveFileDialog
+      $dlg.Title='保存新主计划 · 文件名将作为建议项目名称'
+      $dlg.Filter='Microsoft Project (*.mpp)|*.mpp'
+      $dlg.DefaultExt='mpp'
+      $dlg.AddExtension=$true
+      $dlg.OverwritePrompt=$false
+      $dlg.CheckPathExists=$true
+      $dlg.RestoreDirectory=$true
+      try{
+        $win.Show()
+        $win.Activate()
+        while($dlg.ShowDialog($win) -eq 'OK'){
+          if([IO.File]::Exists($dlg.FileName)){
+            [void][System.Windows.Forms.MessageBox]::Show($win,'同名文件已存在。请换一个文件名，原计划将保留。','合序')
+            continue
+          }
+          [Console]::Write($dlg.FileName)
+          break
+        }
+      }finally{$dlg.Dispose();$win.Dispose()}
+      `));
+    } catch {
+      throw new Error('无法打开主计划保存窗口，请检查本机桌面权限。');
+    }
+    if (!stdout) return null;
+    if (
+      !path.isAbsolute(stdout) ||
+      path.extname(stdout).toLowerCase() !== '.mpp' ||
+      /^[/\\]{2}/.test(stdout) ||
+      stdout.slice(2).includes(':') ||
+      fs.existsSync(stdout)
+    )
+      throw new Error('请在本机目录选择一个尚不存在的 MPP 文件。');
+    return path.resolve(stdout);
+  },
   async choose(kind) {
     const handoff = kind === 'handoff';
     let stdout;

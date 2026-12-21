@@ -160,10 +160,30 @@ function refusal(json, http) {
       'executionID',
       'pri',
       'type',
+      'parent',
+      'begin',
+      'end',
+      'days',
+      'products',
+      'project',
+      'PM',
+      'code',
+      'model',
+      'teamMembers',
     ].includes(k)
   );
+  if (typeof json.message === 'string' && /产品|\bproducts?\b/i.test(json.message)) fields.push('产品');
   const hint = fields.length ? '请检查 ' + fields.join('、') : '请核对必填字段、任务状态及迭代日期范围';
   return `禅道拒绝了请求（HTTP ${http}），${hint}`;
+}
+
+function returnedID(values) {
+  try {
+    const ids = new Set(values.filter((v) => v != null).map((v) => positiveID(v)));
+    if (ids.size === 1) return [...ids][0];
+  } catch {
+    // 非法或相互矛盾的编号不能用于绑定。
+  }
 }
 
 async function request(method, route, body) {
@@ -213,15 +233,19 @@ async function request(method, route, body) {
   if (failed) {
     const reason = refusal(json, http);
     if (!writing) throw responseError(reason, http);
-    if (method === 'POST' && [json.id, json.data?.id, json.task?.id].some((id) => id != null)) {
-      throw responseError('创建响应同时包含失败和任务 ID', http, true);
+    const values = [json.id, json.data?.id, json.task?.id, json.project?.id, json.execution?.id];
+    if (method === 'POST' && values.some((v) => v != null)) {
+      const id = returnedID(values);
+      const error = responseError('创建响应同时包含失败和对象编号' + (id ? ' #' + id : ''), http, true);
+      if (id) error.id = id;
+      throw error;
     }
     return { ok: false, http, body: { error: reason } };
   }
   return { ok: true, http, body: json };
 }
 
-function dateValue(v, field, withTime = false) {
+export function dateValue(v, field, withTime = false) {
   if (v == null || v === '' || /^0000-00-00(?:[T ]00:00:00)?$/.test(v)) return '';
   const match =
     typeof v === 'string' &&
@@ -252,6 +276,98 @@ function accountOf(v) {
   return account;
 }
 
+// 仅保留可核对的账号和证据类型。完成后指派人可能是验收者，关闭后常为 closed。
+const actor = (v) => {
+  const a = object(v) ? v.account : v;
+  return plainText(a) &&
+    !!a &&
+    a !== 'closed' &&
+    a.length <= 255 &&
+    !/[\s,;，；\u202a-\u202e\u2066-\u2069]/.test(a)
+    ? a
+    : '';
+};
+const finished = (t) =>
+  (t.status === 'done' ||
+    (t.status === 'closed' &&
+      !['cancel', 'canceled', 'cancelled'].includes(t.closedReason) &&
+      (dateValue(t.finishedDate, '实际完成', true) || actor(t.finishedBy)))) &&
+  Number(t.left) === 0;
+export function completionEvidence(t, actions, users = []) {
+  const who = actor(t.finishedBy);
+  const result = {
+    finishedBy: who,
+    closedBy: actor(t.closedBy),
+    closedReason: plainText(t.closedReason) ? t.closedReason : '',
+    assignedDate: dateValue(t.assignedDate, '指派时间', true),
+    ownerEvidence: who ? 'finishedBy' : '',
+  };
+  if (
+    t.status === 'cancel' ||
+    (t.status === 'closed' && ['cancel', 'canceled', 'cancelled'].includes(result.closedReason))
+  ) {
+    return who || dateValue(t.finishedDate, '实际完成', true)
+      ? { ...result, ownerEvidence: 'uncertain' }
+      : result;
+  }
+  if (!finished(t)) {
+    if (
+      ['closed', 'done'].includes(t.status) &&
+      (who || t.closedReason === 'done' || dateValue(t.finishedDate, '实际完成', true))
+    )
+      result.ownerEvidence = 'uncertain';
+    if (t.ownerEvidence === 'uncertain') result.ownerEvidence = 'uncertain';
+    return result;
+  }
+  // 不将多成员会签或代理操作自动归于一人。旧站点可能只有动作历史。
+  const ambiguous =
+    t.ownerEvidence === 'uncertain' ||
+    (!!t.finishedBy && !who) ||
+    (!!t.mode && t.mode !== 'single') ||
+    (typeof t.finishedList === 'string' && t.finishedList.split(',').filter(Boolean).length > 1);
+  const log = Array.isArray(actions) ? actions : object(actions) ? Object.values(actions) : [];
+  const steps = log.filter(
+    (a) =>
+      object(a) &&
+      a.objectType === 'task' &&
+      String(a.objectID) === String(t.id) &&
+      ['finished', 'activated', 'reopened', 'cancel', 'canceled', 'cancelled'].includes(a.action)
+  );
+  // 只采信本轮明确的完成动作。指派、开始、关闭、最后编辑和单条工时均不足以证明完成。
+  const ordered = steps
+    .slice()
+    .sort((a, b) => String(a.date).localeCompare(String(b.date)) || Number(a.id) - Number(b.id));
+  const final = ordered.at(-1);
+  const last = final?.action === 'finished' ? actor(final.actor) : '';
+  const updated =
+    last &&
+    Array.isArray(final.history) &&
+    final.history.filter(
+      (h) =>
+        h?.field === 'finishedBy' && h.new && !h.old && (!h.action || String(h.action) === String(final.id))
+    );
+  const samePerson = (v) => {
+    if (v === last) return true;
+    if (!plainText(v) || !v || !Array.isArray(users) || users.some((u) => u?.account === v)) return false;
+    const matches = users.filter((u) => u?.realname === v);
+    return matches.length === 1 && matches[0].account === last;
+  };
+  const confirm =
+    updated &&
+    updated.length === 1 &&
+    samePerson(updated[0].new) &&
+    (!updated[0].newValue || samePerson(updated[0].newValue));
+  const conflict = ambiguous || (last && who && last !== who) || (final && final.action !== 'finished');
+  if (conflict) return { ...result, ownerEvidence: 'uncertain' };
+  if (!who && confirm && ordered.filter((a) => a.date === final.date).length === 1) {
+    return { ...result, finishedBy: last, ownerEvidence: 'history' };
+  }
+  if (!who && last && !confirm) result.ownerEvidence = 'uncertain';
+  if (t.ownerEvidence === 'uncertain' || (who && t.ownerEvidence === 'history'))
+    result.ownerEvidence = t.ownerEvidence;
+  return result;
+}
+
 /** 供三方比对使用。空日期、百分号和数值统一，但不将缺失工时解释成 0。 */
 export function snapshot(t) {
   const id = positiveID(t?.id, '禅道任务 ID');
@@ -260,8 +376,7 @@ export function snapshot(t) {
   const consumed = numStr(t.consumed, '已消耗');
   if (progress === '') {
     const total = Number(left) + Number(consumed);
-    if (t.status === 'done' || (t.status === 'closed' && dateValue(t.finishedDate, '实际完成', true)))
-      progress = '100';
+    if (finished(t)) progress = '100';
     else if (left !== '' && consumed !== '') {
       // 剩余大于零时避免四舍五入为 100，误发完成动作。
       progress = String(
@@ -277,8 +392,9 @@ export function snapshot(t) {
     execution: t.execution == null ? '' : positiveID(t.execution, '迭代 ID'),
     parent: String(t.parent ?? 0),
     isParent: String(t.isParent ?? 0),
-    status: t.status ?? '',
+    status: ['canceled', 'cancelled'].includes(t.status) ? 'cancel' : (t.status ?? ''),
     assignedTo: accountOf(t.assignedTo),
+    ...completionEvidence(t),
     estStarted: dateValue(t.estStarted, '预计开始'),
     deadline: dateValue(t.deadline, '截止日期'),
     estimate: numStr(t.estimate, '预计工时'),
@@ -332,12 +448,12 @@ function normalizeTask(t, executionID) {
   return { ...t, ...snap };
 }
 
-async function detail(kind, id) {
+async function detail(kind, id, users) {
   const { body } = await request('GET', `/${kind}s/${id}`);
   const item = object(body[kind]) ? body[kind] : body;
   if (!object(item) || String(item.id) !== id)
     throw new Error(`禅道返回的 ${kind} ID 与请求的 ${id} 不符，请核对站点和权限`);
-  return item;
+  return kind === 'task' ? { ...item, ...completionEvidence(item, body.actions, users) } : item;
 }
 
 function normalizeExecution(e) {
@@ -349,8 +465,15 @@ function normalizeExecution(e) {
 export async function getExecution(executionID) {
   return normalizeExecution(await detail('execution', positiveID(executionID, '迭代 ID')));
 }
-export async function getTask(taskID) {
-  return normalizeTask(await detail('task', positiveID(taskID, '任务 ID')));
+export async function getTask(taskID, users) {
+  return normalizeTask(await detail('task', positiveID(taskID, '任务 ID'), users));
+}
+async function parentDetail(id) {
+  const raw = await detail('task', id);
+  if (raw.parent == null || !['0', '1'].includes(String(raw.isParent))) {
+    throw responseError('任务 #' + id + ' 缺少可核实的层级信息，不能安全拆分。', 409);
+  }
+  return normalizeTask(raw);
 }
 export async function getProject(projectID) {
   return detail('project', positiveID(projectID, '项目 ID'));
@@ -364,13 +487,16 @@ function pageCount(v) {
 
 /** 整次分页须完整一致。中途重复、页数变化或条数不符时，不能拿半份列表推断任务消失。 */
 async function list(route, key, size, label) {
+  const owner = authInfo();
   const items = [];
   const ids = new Set();
+  let counted = 0;
   let pages = 1;
   let total;
   for (let page = 1; page <= pages; page++) {
     const sep = route.includes('?') ? '&' : '?';
     const { body } = await request('GET', `${route}${sep}recPerPage=${size}&pageID=${page}`);
+    if (authInfo() !== owner) throw responseError('分页读取期间登录身份已变化，请重新核对。', 409);
     const rows = body[key];
     const pager = body.pager ?? {};
     const fail = (reason) => {
@@ -381,8 +507,12 @@ async function list(route, key, size, label) {
     const count = pageCount(pager.recTotal ?? body.total);
     const limit = pageCount(pager.recPerPage) ?? size;
     const reported = pageCount(pager.pageTotal);
-    if (limit < 1 || rows.length > limit) fail('每页条数异常');
-    if (reported === undefined && count === undefined && rows.length >= limit) fail('已满且缺少分页信息');
+    // 开源版项目集分页按顶层对象计数，当前页还会附带层级内的项目及下级项目集。
+    const roots = key === 'programs' && new Set(rows.map((r) => String(r?.id)));
+    const length = roots ? rows.filter((r) => !roots.has(String(r?.parent ?? 0))).length : rows.length;
+    if (limit < 1 || length > limit || (rows.length && !length)) fail('每页条数异常');
+    if (reported === undefined && count === undefined && length >= limit) fail('已满且缺少分页信息');
+    counted += length;
     const expected = reported ?? (count === undefined ? 1 : Math.ceil(count / limit));
     if (expected > 10000 || (expected === 0 && rows.length > 0)) fail('页数异常');
     if (page === 1) {
@@ -398,8 +528,8 @@ async function list(route, key, size, label) {
       items.push(row);
     }
   }
-  if (total !== undefined && items.length !== total) {
-    throw new Error(`${label}条数不符，预计 ${total} 条，实际 ${items.length} 条，请重新读取完整列表`);
+  if (total !== undefined && counted !== total) {
+    throw new Error(`${label}条数不符，预计 ${total} 条，实际 ${counted} 条，请重新读取完整列表`);
   }
   return items;
 }
@@ -443,6 +573,34 @@ export async function userAccounts() {
   const users = await list('/users', 'users', 600, '用户列表');
   return users.map((u) => ({ account: u.account, realname: u.realname ?? '' }));
 }
+
+// 站点模块只开放固定路由。沿用同一登录态、分页完整性、禁止重定向和写入不重试的约定。
+// 22.2 在 GET 动作路由中需要显式指明对象参数，否则会回到当前默认的项目或执行。
+export const provisionApi = Object.freeze({
+  directory: () => list('/users?browseType=inside&orderBy=id_asc', 'users', 200, '公司人员'),
+  programs: () => list('/programs?status=all&orderBy=id_asc', 'programs', 100, '项目集'),
+  products: () => list('/products?browseType=all&orderBy=id_asc', 'products', 100, '产品'),
+  createProject: (body) => postObject('project', '项目', body),
+  createExecution: (body) => postObject('execution', '执行', body),
+  async projectProducts(id) {
+    const pid = positiveID(id, '项目 ID');
+    return (await request('GET', `/projects/${pid}/manageProducts?projectID=${pid}`)).body;
+  },
+  async team(kind, id, edit = false, payload) {
+    if (kind !== 'project' && kind !== 'execution') throw new Error('团队对象无效。');
+    const target = positiveID(id, '团队所属编号');
+    const route = `/${kind}s/${target}/${edit ? 'manageMembers' : 'team'}`;
+    if (payload !== undefined) {
+      if (!edit) throw new Error('团队操作无效。');
+      return request('POST', route, payload);
+    }
+    return (await request('GET', route + '?' + kind + 'ID=' + target)).body;
+  },
+  async efforts(id) {
+    const task = positiveID(id, '禅道任务 ID');
+    return (await request('GET', `/tasks/${task}/recordWorkhour?taskID=${task}`)).body;
+  },
+});
 export async function listExecutions() {
   const rows = await list('/executions?browseType=all', 'executions', 1000, '迭代列表');
   return rows.map(normalizeExecution);
@@ -467,6 +625,7 @@ const fieldsByAction = {
   activate: ['left', 'assignedTo'],
   create: [
     'executionID',
+    'parent',
     'type',
     'name',
     'assignedTo',
@@ -493,8 +652,8 @@ function checkFields(fields, action) {
       if (value !== parsed) throw new Error(`${key} 日期格式不符合要求`);
     } else if (key === 'assignedTo') {
       if (accountOf(value) !== value || value === 'closed') throw new Error('指派人须填写有效账号');
-    } else if (['executionID', 'pri', 'module', 'story'].includes(key)) {
-      if (key === 'executionID' || (value !== '0' && value !== 0)) positiveID(value, key);
+    } else if (['executionID', 'parent', 'pri', 'module', 'story'].includes(key)) {
+      if (key === 'executionID' || key === 'parent' || (value !== '0' && value !== 0)) positiveID(value, key);
     } else if (key === 'desc' ? typeof value !== 'string' : !plainText(value) || !value.trim()) {
       throw new Error(`${key} 字段无效`);
     }
@@ -531,16 +690,136 @@ export async function activateTask(id, payload) {
   return change(id, 'activate', payload);
 }
 
-export async function createTask(fields) {
-  checkFields(fields, 'create');
-  const { ok, http, body } = await request('POST', '/tasks', fields);
-  if (!ok) throw Object.assign(responseError(body.error, http), { rejected: true });
-  const values = [body.id, body.task?.id, body.data?.id].filter((v) => v != null);
+async function postObject(kind, label, args) {
+  let result;
   try {
-    const ids = new Set(values.map((v) => positiveID(v, '新任务 ID')));
-    if (ids.size === 1) return { id: [...ids][0] };
-  } catch {
-    /* ID 非法与缺失都无法安全建立关联 */
+    result = await request('POST', '/' + kind + 's', args);
+  } catch (error) {
+    if (!error.uncertain) error.rejected = true;
+    throw error;
   }
-  throw responseError('未收到唯一有效的新任务 ID', http, true);
+  const { ok, http, body } = result;
+  if (!ok) throw Object.assign(responseError(body.error, http >= 400 ? http : 400), { rejected: true });
+  const id = returnedID([body.id, body[kind]?.id, body.data?.id]);
+  if (!id) throw responseError('未收到唯一有效的新' + label + ' ID', http, true);
+  return { id };
+}
+
+export async function createTask(fields, expectedChildren = undefined) {
+  let owner, args, parentID, previous;
+  try {
+    checkFields(fields, 'create');
+    args = { ...fields };
+    parentID = Object.hasOwn(args, 'parent') ? positiveID(args.parent, '父任务 ID') : undefined;
+    owner = authInfo();
+    if (parentID) {
+      const parent = await parentDetail(parentID);
+      previous = checkChildParent(parent, args);
+      if (
+        expectedChildren &&
+        (expectedChildren.size !== previous.size || [...expectedChildren].some((id) => !previous.has(id)))
+      ) {
+        throw responseError('父任务下的明细已变化，未继续创建，请重新核对。', 409);
+      }
+      if (authInfo() !== owner) throw responseError('登录身份已改变，未创建子任务，请重新核对。', 409);
+      args.parent = Number(parentID);
+    }
+  } catch (error) {
+    error.rejected = true; // 参数与父项校验阶段还未发送写请求。
+    error.uncertain = false;
+    throw error;
+  }
+  const { id } = await postObject('task', '任务', args);
+  if (!parentID) {
+    if (session?.auth !== owner)
+      throw Object.assign(responseError(`已收到任务 #${id}，但登录身份已改变`, 409, true), { id });
+    return { id };
+  }
+  try {
+    if (previous.has(id) || id === parentID || authInfo() !== owner) throw new Error();
+    const child = await getTask(id);
+    if (authInfo() !== owner) throw new Error();
+    const parent = await parentDetail(parentID);
+    const children = childIndex(parent);
+    if (
+      authInfo() !== owner ||
+      child.parent !== parentID ||
+      child.execution !== parent.execution ||
+      parent.execution !== String(args.executionID) ||
+      !['0', '-1'].includes(parent.parent) ||
+      child.name !== args.name ||
+      child.type !== args.type ||
+      (args.assignedTo !== undefined && args.assignedTo !== child.assignedTo) ||
+      (args.estimate !== undefined && numStr(args.estimate) !== child.estimate) ||
+      (args.estStarted && args.estStarted !== child.estStarted) ||
+      (args.deadline && args.deadline !== child.deadline) ||
+      children.size !== previous.size + 1 ||
+      !children.has(id) ||
+      !Object.values(parent.children).some((c) => String(c.id) === id && c.name === args.name) ||
+      [...previous].some((old) => !children.has(old))
+    )
+      throw new Error();
+  } catch (err) {
+    // 返回 ID 只是一条线索。不可将未挂入父任务的对象当成成功，也不可补发为普通任务。
+    throw Object.assign(
+      responseError(
+        `已收到任务 #${id}，但未核实它与父任务 #${parentID} 的关系及内容`,
+        err?.http ?? 409,
+        true
+      ),
+      { id, parent: parentID }
+    );
+  }
+  return { id };
+}
+
+function childIndex(parent) {
+  if (!Array.isArray(parent.children) && !object(parent.children))
+    throw responseError('当前禅道未返回可核实的子任务清单，不能安全拆分。', 409);
+  const ids = new Set();
+  for (const child of Object.values(parent.children)) {
+    const id = positiveID(child?.id, '子任务 ID');
+    if (
+      id === parent.id ||
+      ids.has(id) ||
+      String(child.parent) !== parent.id ||
+      String(child.execution) !== parent.execution ||
+      !plainText(child.name) ||
+      !child.name.trim()
+    )
+      throw responseError(`父任务 #${parent.id} 的子任务清单不完整或关系异常，请先核对。`, 409);
+    ids.add(id);
+  }
+  if ((parent.isParent === '1' || parent.parent === '-1') !== Boolean(ids.size))
+    throw responseError(`父任务 #${parent.id} 的子任务标识与清单不一致，请先核对。`, 409);
+  return ids;
+}
+
+/** 22.2 单项创建使用原生 parent 字段。已有独立耗时的父项转汇总会重算消耗，不能静默拆分。 */
+export function checkChildParent(parent, item) {
+  checkFields(item, 'create');
+  const fail = (reason) => {
+    throw Object.assign(responseError(`父任务 #${parent.id} ${reason}，请先核对后再发布。`, 409), {
+      rejected: true,
+    });
+  };
+  if (item.parent != null && String(item.parent) !== parent.id) fail('与所选父任务编号不一致');
+  if (parent.execution !== String(item.executionID)) fail('不属于本次执行');
+  if (parent.parent !== '0' && parent.parent !== '-1') fail('本身已经是子任务，当前不支持继续拆成孙任务');
+  if (!['wait', 'doing'].includes(parent.status) || Number(parent.deleted || 0) !== 0)
+    fail('当前状态不可拆分');
+  if (parent.mode && parent.mode !== 'single') fail('有多人协作或会签记录');
+  const ids = childIndex(parent);
+  if (!ids.size && Number(parent.consumed) > 0) fail('已有直接报工，拆分可能重算历史工时');
+  const children = Object.values(parent.children);
+  if (
+    ids.size &&
+    Number(parent.consumed) > 0 &&
+    (children.some((c) => numStr(c.consumed) === '') ||
+      Math.abs(children.reduce((sum, c) => sum + Number(c.consumed), 0) - Number(parent.consumed)) > 0.00001)
+  )
+    fail('已有消耗与子任务合计不一致，可能包含独立报工');
+  if (children.some((c) => c.name.trim().toLowerCase() === item.name.trim().toLowerCase()))
+    fail('已有同名子任务，不能重复创建');
+  return ids;
 }

@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { evaluate, executionFields } from './rules.js';
+import { forecastNative, verifyForecast } from './native-preview.js';
 import {
   check,
   hash,
@@ -26,6 +27,8 @@ import {
 } from './transaction-store.js';
 export { status, restore, exportHandoff, lastReceipt } from './transaction-store.js';
 
+import { delaysFor, reconcileSchedule } from './schedule.js';
+import { previewTeam, applyTeam } from './team-plan.js';
 const previews = new Map();
 const lifetime = 30 * 60 * 1000;
 const all = (object) => Object.entries(object || {});
@@ -61,8 +64,77 @@ const localKeys = [
   ...executionKeys,
   'actual',
   'percent',
+  'work',
+  'remaining',
+  'workPercent',
+  'actualStart',
+  'actualFinish',
+  'nativeStart',
+  'nativeFinish',
+  'durationHours',
+  'nativeAssignments',
+  'manual',
+  'hasBaseline',
+  'baselineStart',
+  'baselineFinish',
+  'baselineWork',
+  'vendor',
+  'vendorHours',
+  'vendorProgress',
+  'resourceAccount',
+  'schema31',
+  'taskType',
+  'planStart',
+  'planFinish',
 ];
 const localCopy = (row) => fields(row, localKeys);
+const peopleKeys = [
+  'finishedBy',
+  'closedBy',
+  'closedReason',
+  'ownerEvidence',
+  'priorFinishedBy',
+  'priorFinishedDate',
+];
+const decisionFields = (i) =>
+  fields(i, ['kind', 'uid', 'id', 'name', 'field', 'reason', 'project', 'zentao']);
+const publicSummary = (row) => row && fields(row, [...localKeys.filter((k) => !idFields.includes(k))]);
+const completedBy = (t) =>
+  t &&
+  ['done', 'closed'].includes(t.status) &&
+  t.ownerEvidence !== 'uncertain' &&
+  !['cancel', 'canceled', 'cancelled'].includes(t.closedReason)
+    ? t.finishedBy || ''
+    : '';
+export function withPeople(rows, bindings) {
+  return rows.map((row) => {
+    const b = bindings[row.id];
+    if (!row.id || !b?.remote || b.local?.key !== row.key || b.local?.stamp !== row.stamp) return row;
+    const t = b.remote,
+      finishedBy = completedBy(t);
+    return {
+      ...row,
+      finishedBy,
+      planStart: row.planStart || t.estStarted || '',
+      planFinish: row.planFinish || t.deadline || '',
+      closedBy: t.closedBy || '',
+      closedReason: t.closedReason || '',
+      ownerEvidence: t.ownerEvidence || '',
+      ...(!finishedBy &&
+        b.lastCompletion && {
+          priorFinishedBy: b.lastCompletion.account,
+          priorFinishedDate: b.lastCompletion.at,
+        }),
+    };
+  });
+}
+export function inspectRows(ctx, rows) {
+  if (ctx.handoff) return rows;
+  const s = scope(ctx, false);
+  const { head } = references(s);
+  if (!head || head.owner !== s.owner || !sameFile(s.file, head.file)) return rows;
+  return withPeople(rows, head.bindings);
+}
 const remoteKeys = [
   'id',
   'execution',
@@ -74,6 +146,11 @@ const remoteKeys = [
   'deadline',
   'estimate',
   'assignedTo',
+  'assignedDate',
+  'finishedBy',
+  'closedBy',
+  'closedReason',
+  'ownerEvidence',
   'status',
   'consumed',
   'left',
@@ -108,13 +185,15 @@ function remoteRow(row, execution) {
   }
   result.id = String(row.id);
   result.execution = String(row.execution);
+  for (const k of ['finishedBy', 'closedBy', 'closedReason', 'ownerEvidence', 'assignedDate'])
+    result[k] ??= '';
   if (row.parent != null) result.parent = String(row.parent);
   if (row.isParent != null) result.isParent = String(row.isParent);
   return result;
 }
 async function task(ctx, id, execution) {
   await ctx.check?.();
-  const row = remoteRow(await ctx.api.getTask(id), execution);
+  const row = remoteRow(await ctx.api.getTask(id, ctx.users), execution);
   check(row.id === id, '读取禅道任务详情时返回了不同的编号，请检查项目权限。');
   return row;
 }
@@ -161,7 +240,82 @@ async function currentTasks(ctx, mapping, base, ops) {
       const remote = remoteRow(task, execution);
       check(!ids.has(remote.id), '禅道返回了重复任务编号，请重新获取完整列表。');
       ids.add(remote.id);
+      // 部分部署的列表缺少完成者。只有原任务的受权详情能补充，不能用关闭人猜测。
+      const prior = base.bindings[remote.id]?.remote;
+      const fresh =
+        !prior ||
+        prior.finishedBy !== remote.finishedBy ||
+        prior.finishedDate !== remote.finishedDate ||
+        prior.status !== remote.status ||
+        prior.ownerEvidence === 'uncertain' ||
+        prior.lastEditedDate !== remote.lastEditedDate;
+      if (
+        ['done', 'closed'].includes(remote.status) &&
+        (!remote.finishedBy || fresh) &&
+        remote.ownerEvidence !== 'uncertain' &&
+        !['cancel', 'canceled', 'cancelled'].includes(remote.closedReason) &&
+        (base.bindings[remote.id] || validId(remote.parent) || ops.length)
+      ) {
+        try {
+          const detail = remoteRow(await ctx.api.getTask(remote.id, ctx.users), execution);
+          check(
+            detail.id === remote.id &&
+              ['status', 'consumed', 'left', 'assignedTo', 'finishedDate'].every((k) =>
+                equal(k, detail[k], remote[k])
+              ),
+            '核对完成证据时任务 #' + remote.id + ' 已变化，请重新检查。'
+          );
+          const disputed = ['finishedBy', 'closedBy', 'closedReason'].some(
+            (k) => remote[k] && detail[k] && remote[k] !== detail[k]
+          );
+          for (const k of ['finishedBy', 'closedBy', 'closedReason', 'ownerEvidence'])
+            if (detail[k] && !remote[k]) remote[k] = detail[k];
+          if (disputed || detail.ownerEvidence === 'uncertain') remote.ownerEvidence = 'uncertain';
+        } catch (e) {
+          if (![403, 404].includes(e.http)) throw e;
+          remote.ownerEvidence = 'uncertain';
+        }
+      }
       result.push(remote);
+    }
+  }
+  if (typeof ctx.api.childrenOf === 'function') {
+    // 新接收的每一层都从父详情再次核对。只看总工时无法发现缺失的零工时行。
+    const groups = new Map();
+    for (const t of result) {
+      if (!validId(t.parent)) continue;
+      if (!groups.has(t.parent)) groups.set(t.parent, []);
+      groups.get(t.parent).push(t);
+    }
+    const byID = index(result, 'id');
+    for (const [id, children] of groups) {
+      const parent = byID.get(id);
+      if (!parent) continue;
+      const prior = base.bindings[id]?.remote;
+      if (
+        prior &&
+        children.every((c) => base.bindings[c.id]) &&
+        ['status', 'consumed', 'left', 'estimate', 'lastEditedDate'].every((k) =>
+          equal(k, prior[k], parent[k])
+        )
+      )
+        continue;
+      let top = parent,
+        seen = new Set();
+      while (top && validId(top.parent) && !seen.has(top.id)) {
+        seen.add(top.id);
+        top = byID.get(top.parent);
+      }
+      if (!base.bindings[top?.id] && !ops.length) continue;
+      await ctx.check?.();
+      const listed = await ctx.api.childrenOf(id);
+      if (listed === null) continue;
+      check(
+        listed.length === children.length &&
+          listed.every((c) => c.execution === parent.execution && c.parent === id) &&
+          hash(listed.map((c) => c.id).sort()) === hash(children.map((c) => c.id).sort()),
+        '父任务 #' + id + ' 的下级编号与执行列表不一致。请检查权限、跨执行和列表完整性后重试。'
+      );
     }
   }
   return result.sort(byId);
@@ -171,20 +325,35 @@ function confirmCode(kind, ...details) {
 }
 const choice = (ctx, code) => Object.hasOwn(ctx.choices || {}, code) && ctx.choices[code] === 'accept';
 const localIdentity = (row) =>
-  fields(row, ['uid', 'parentUid', 'name', 'type', 'owner', 'estimate', 'start', 'finish']);
-const unbound = (row) => row && !row.id && !row.key && !row.stamp && !row.summary && !row.milestone;
+  fields(row, [
+    'uid',
+    'parentUid',
+    'name',
+    'type',
+    'owner',
+    'estimate',
+    'start',
+    'finish',
+    'vendor',
+    'vendorHours',
+    'resourceAccount',
+    'ownerText',
+  ]);
+const unbound = (row, group = false) =>
+  row && !row.id && !row.key && !row.stamp && (!row.summary || group) && !row.milestone;
+const sameParent = (r, b) =>
+  b.parent ? String(r.parent) === String(b.parent) : ['0', '-1'].includes(String(r.parent));
 function fitsRequest(row, body) {
   return (
     row &&
     row.execution === String(body.executionID) &&
-    ['0', '-1'].includes(row.parent) &&
+    sameParent(row, body) &&
     row.type === body.type &&
     matches(row, fields(body, writeFields))
   );
 }
 function possibleReceipt(row, op) {
-  if (row.execution !== op.execution || row.type !== op.body.type || !['0', '-1'].includes(row.parent))
-    return false;
+  if (row.execution !== op.execution || row.type !== op.body.type || !sameParent(row, op.body)) return false;
   if (op.id) return op.id === row.id;
   // 仅允许未完成批次中、原列表没有的候选。名称相同还须至少两项业务依据相符。
   const others = writeFields.slice(1).filter((k) => equal(k, row[k], op.body[k]));
@@ -247,7 +416,7 @@ function recovery(ctx, run, ops, rows, base, current) {
       }
       continue;
     }
-    if (!unbound(row) || !matches(row, op.local)) {
+    if (!unbound(row, op.group) || !matches(row, op.local)) {
       warn('issue', '上次发布的原始行已改变，请先恢复中断时的计划，不要重新创建。');
       continue;
     }
@@ -302,6 +471,7 @@ function recovery(ctx, run, ops, rows, base, current) {
     const live = remotes.get(id);
     if (
       !live ||
+      !sameParent(live, op.body) ||
       live.execution !== op.execution ||
       seen.has(id) ||
       reserved.has(id) ||
@@ -321,12 +491,45 @@ function recovery(ctx, run, ops, rows, base, current) {
       }
     }
     // 将已确认身份的行作为既有绑定交给三方比对，后续变化仍像普通任务那样处理。
-    const remote = op.remote || { ...live, ...fields(op.body, writeFields) };
+    // 以首次发布的待开始状态为起点，不能把断线期间的改派和完成当成已确认。
+    const remote = op.remote || {
+      ...live,
+      ...fields(op.body, writeFields),
+      assignedDate: '',
+      finishedBy: '',
+      closedBy: '',
+      closedReason: '',
+      ownerEvidence: '',
+      parent: String(op.body.parent || 0),
+      isParent: '0',
+      realStarted: '',
+      finishedDate: '',
+      consumed: '0',
+      left: String(op.body.estimate),
+      progress: '0',
+      status: 'wait',
+    };
     if (!base.stamp) base.stamp = run.id;
     const identity = { id, key: op.key, stamp: base.stamp };
-    const initial = { ...identity, ...executionFields(remote) };
+    const initial = {
+      ...identity,
+      ...fields(op.rowDefaults || {}, ['owner', 'type', 'estimate', 'vendor', 'vendorHours']),
+      ...executionFields(remote),
+    };
     Object.assign(row, initial);
-    base.bindings[id] = { local: localCopy(row), remote };
+    const restored = localCopy(row);
+    // 父编号已回读，但第一条子任务尚未发出。只放行本批次可追溯、未开始且无子项的父行。
+    if (
+      op.group &&
+      row.summary &&
+      live.status === 'wait' &&
+      !Number(live.consumed) &&
+      !live.realStarted &&
+      live.isParent !== '1' &&
+      !current.some((t) => t.parent === id)
+    )
+      restored.summary = false;
+    base.bindings[id] = { local: restored, remote };
     reserved.add(id);
     links.push({ op, id, fields: initial, remote });
     warn('pull', '已核实上次的禅道任务 #' + id + '，本轮补回绑定。', { id });
@@ -338,9 +541,15 @@ function authenticateBase(s, refs, ctx, source) {
   const { head, pending } = refs;
   const imported = ctx.handoff ? handoff(s, ctx.handoff, source.sha) : pending?.imported;
   if (imported) {
-    check(!pending || pending.imported?.stamp === imported.stamp, '本机有未完成的提交，请先恢复，再接收交接。');
+    check(
+      !pending || pending.imported?.stamp === imported.stamp,
+      '本机有未完成的提交，请先恢复，再接收交接。'
+    );
     check(!head || head.stamp === imported.stamp, '交接记录不是本机的最新批次，请使用最新交接件。');
-    check(imported.sha === source.sha || pending?.source === source.sha, '主计划已被修改，请使用原交接文件。');
+    check(
+      imported.sha === source.sha || pending?.source === source.sha,
+      '主计划已被修改，请使用原交接文件。'
+    );
     if (head) check(hash(head.bindings) === hash(imported.bindings), '交接关系与本机最新版本不一致。');
   } else {
     check(!head || head.owner === s.owner, '该项目由另一账号维护，请取得最新主计划及交接记录后接管。');
@@ -351,7 +560,9 @@ function authenticateBase(s, refs, ctx, source) {
     );
   }
   const origin = imported || head;
-  const base = origin ? copy({ stamp: origin.stamp, bindings: origin.bindings }) : { stamp: '', bindings: {} };
+  const base = origin
+    ? copy({ stamp: origin.stamp, bindings: origin.bindings })
+    : { stamp: '', bindings: {} };
   return { imported, base };
 }
 function handoffReview(ctx, imported, rows, current, result) {
@@ -380,12 +591,13 @@ function handoffReview(ctx, imported, rows, current, result) {
       kind: 'warning',
       name: '接收主计划',
       code,
-      reason: '已验证 ' + bindings.length + ' 条绑定。确认在此账号下继续维护，交接后请停用原电脑上的工作副本。',
+      reason:
+        '已验证 ' + bindings.length + ' 条绑定。确认在此账号下继续维护，交接后请停用原电脑上的工作副本。',
     });
     result.blocked = true;
   } else
     result.items.unshift({
-      kind: 'pull',
+      kind: 'record',
       name: '接收主计划',
       reason: '本次同步完成后，由当前账号维护主计划。',
     });
@@ -410,6 +622,13 @@ function summary(plan, recover) {
   }
   return counts;
 }
+function executionFieldsSafe(t, fallback) {
+  return (
+    { done: '已完成', closed: '已关闭', cancel: '已取消', wait: '待开始', doing: '进行中', pause: '已暂停' }[
+      t.status
+    ] || fallback
+  );
+}
 async function analyze(ctx, s, previous) {
   await ctx.check?.('remote');
   const source = readBytes(s.file);
@@ -420,7 +639,7 @@ async function analyze(ctx, s, previous) {
     );
   const refs = reconcile(s, references(s), source.sha);
   const { imported, base } = authenticateBase(s, refs, ctx, source);
-  const { rows } = previous || (await ctx.office.readPlan(s.file));
+  const { rows, projectSummary, resources } = previous || (await ctx.office.readPlan(s.file));
   check(Array.isArray(rows) && rows.length, '计划中没有任务，请先在 Project 中编制项目计划。', 400);
   check(fileVersion(s.file) === source.version, '读取期间计划被修改，请重新核对。');
   const mapping = resolveMapping(rows, ctx, refs.pending?.mapping || imported?.mapping || refs.head?.mapping);
@@ -434,6 +653,10 @@ async function analyze(ctx, s, previous) {
     current,
     executions: ctx.executions,
     users: ctx.users || [],
+    site: ctx.site,
+    manager: ctx.owner,
+    protocol: ctx.protocol,
+    resources,
     mapping,
     choices: ctx.choices || {},
   });
@@ -444,13 +667,33 @@ async function analyze(ctx, s, previous) {
       ...recover.items,
       ...plan.items.filter((item) => {
         if (item.kind === 'same' && identities.has(item.id)) return false;
-        if (recover.blocked && item.kind === 'issue' && (identities.has(item.id) || localPending.has(item.uid)))
+        if (
+          recover.blocked &&
+          item.kind === 'issue' &&
+          (identities.has(item.id) || localPending.has(item.uid))
+        )
           return false;
         return true;
       }),
     ];
   }
   if (recover.blocked) plan.blocked = true;
+  check(
+    !ctx.readOnlySite || (!plan.creates.length && !plan.pushes.length),
+    '项目已结束或暂停，禁止向禅道下发变更。'
+  );
+  for (const link of recover.links) {
+    if (plan.deferredIds.includes(link.id) && !plan.blocked) {
+      plan.items.unshift({
+        kind: 'issue',
+        name: link.op.name,
+        id: link.id,
+        uid: link.op.uid,
+        reason: '本次跳过了中断任务。为保护已下发的编号，请先完成该任务核实，再同步其他任务。',
+      });
+      plan.blocked = true;
+    }
+  }
   for (const op of recover.release) {
     if (op.kind !== 'create') continue;
     const retry = plan.creates.find((c) => c.uid === op.uid);
@@ -466,6 +709,65 @@ async function analyze(ctx, s, previous) {
     }
   }
   handoffReview(ctx, imported, working, current, plan);
+  let projection;
+  if (
+    !plan.blocked &&
+    (plan.updates.length ||
+      plan.additions.length ||
+      plan.creates.length ||
+      recover.links.length ||
+      plan.adjustments?.length ||
+      plan.directory)
+  ) {
+    try {
+      projection = await forecastNative(
+        ctx,
+        source,
+        s.file,
+        rows,
+        plan,
+        recover,
+        projectSummary,
+        previous?.projection
+      );
+    } catch (e) {
+      plan.blocked = true;
+      plan.items.unshift({
+        kind: 'issue',
+        field: 'native',
+        name: 'Project 副本试算未通过',
+        reason: (e.message || '请核实日期、资源分配与原生进度。') + ' 本次未写入禅道或主计划。',
+      });
+    }
+    if (projection)
+      check(
+        fileVersion(s.file) === source.version && readBytes(s.file).sha === source.sha,
+        '试算期间计划被修改，请重新核对。'
+      );
+  }
+  if (!plan.blocked) reconcileSchedule(ctx, working, base, current, plan, projection);
+  if (!plan.blocked && !ctx.readOnlySite) await previewTeam(ctx, plan);
+  const displayed = projection?.output?.rows || working;
+  const liveById = index(current, 'id');
+  const delays = delaysFor(
+    displayed.map((r) => {
+      const t = liveById.get(r.id);
+      return t
+        ? {
+            ...r,
+            planStart: t.estStarted,
+            planFinish: t.deadline,
+            finishedDate: t.finishedDate,
+            status: executionFieldsSafe(t, r.status),
+          }
+        : r;
+    }),
+    ctx.today
+  );
+  const noBaseline = displayed.filter(
+    (r) => !r.summary && r.type !== '管理' && r.hasBaseline === false
+  ).length;
+  if (noBaseline && (ctx.protocol >= 31 || rows.some((r) => r.schema31))) plan.missingBaseline = noBaseline;
   const counts = summary(plan, recover);
   const effective = !!(
     counts.create ||
@@ -474,6 +776,8 @@ async function analyze(ctx, s, previous) {
     counts.split ||
     counts.acknowledged ||
     counts.recover ||
+    plan.adjustments?.length ||
+    plan.directoryChanges ||
     imported ||
     refs.pending
   );
@@ -497,8 +801,28 @@ async function analyze(ctx, s, previous) {
     ctx.choices || {},
     plan,
     recover,
+    projection?.input,
+    projection?.state,
+    projection?.summary,
   ]);
-  return { rows, refs, imported, base, current, source, mapping, plan, recover, proof, canApply, counts };
+  return {
+    rows,
+    refs,
+    imported,
+    base,
+    current,
+    source,
+    mapping,
+    plan,
+    recover,
+    proof,
+    canApply,
+    counts,
+    projection,
+    projectSummary,
+    resources,
+    delays,
+  };
 }
 
 export function invalidate(ctx) {
@@ -512,6 +836,7 @@ export async function prepare(ctx) {
     previews.delete(s.id);
     const result = await analyze(ctx, s);
     const { rows, refs, plan, mapping, source, canApply, proof, counts } = result;
+    const liveByID = index(result.current, 'id');
     const token = canApply ? randomUUID() : null;
     if (token) {
       if (previews.size > 40) previews.delete(previews.keys().next().value);
@@ -520,6 +845,9 @@ export async function prepare(ctx) {
         proof,
         expires: Date.now() + lifetime,
         rows: copy(rows),
+        projection: result.projection,
+        projectSummary: result.projectSummary,
+        resources: result.resources,
         sha: source.sha,
         version: source.version,
         file: s.file,
@@ -534,7 +862,29 @@ export async function prepare(ctx) {
       blocked: !!plan.blocked,
       items: plan.items,
       counts,
-      rows: copy(rows),
+      rows: withPeople(copy(rows), result.base.bindings).map((r) => {
+        if (!r.id && result.projection) {
+          const x = result.projection.output.rows.find((e) => e.uid === r.uid);
+          if (x)
+            return {
+              ...r,
+              start: x.start,
+              finish: x.finish,
+              vendor: x.vendor,
+              vendorHours: x.vendorHours,
+              owner: x.owner,
+            };
+        }
+        const task = liveByID.get(r.id);
+        return task ? { ...r, planStart: task.estStarted, planFinish: task.deadline } : r;
+      }),
+      impact: result.projection?.view,
+      delays: result.delays,
+      schedule: plan.schedule,
+      staffing: plan.staffing,
+      missingBaseline: plan.missingBaseline || 0,
+      ...(ctx.publishProof && { publication: publicationShape(plan) }),
+      projectSummary: result.projectSummary,
       mapping: copy(mapping),
       executions: copy(ctx.executions),
       first: !refs.head && !result.imported,
@@ -575,7 +925,7 @@ function checkRevision(s, expected, full = false) {
     '主计划发生变化，已停止后续操作。请保留原文件，重新检查。'
   );
 }
-function targetForPlan(plan, stamp, receipts, restored) {
+function targetForPlan(plan, stamp, receipts, restored, live) {
   const updates = new Map();
   const update = (uid, fields) => {
     const row = updates.get(uid) || { uid, fields: {} };
@@ -585,16 +935,40 @@ function targetForPlan(plan, stamp, receipts, restored) {
   for (const { local } of Object.values(plan.base.bindings)) update(local.uid, { stamp });
   for (const link of restored) update(link.op.uid, { ...link.fields, stamp });
   for (const u of plan.plan.updates) update(u.uid, u.fields);
+  for (const create of plan.plan.creates) if (create.native) update(create.uid, { native: create.native });
+  for (const edit of plan.plan.adjustments || []) update(edit.uid, edit.fields);
   for (const receipt of receipts) {
     const identity = receipt.kind === 'create' ? { id: receipt.id, key: receipt.key } : {};
     update(receipt.uid, { ...identity, ...executionFields(receipt.remote), stamp });
   }
-  const additions = plan.plan.additions.map((row) => ({ ...row, key: randomUUID(), stamp }));
-  return { updates: Array.from(updates.values()), additions };
+  const original = new Map(plan.rows.map((r) => [r.uid, r]));
+  for (const { uid, fields } of updates.values()) {
+    const source = original.get(uid);
+    if (!source?.schema31) continue;
+    const id = fields.id || source.id;
+    const item = live.get(id);
+    if (!item || plan.plan.deferredIds.includes(id)) continue;
+    fields.planStart = item.estStarted || '';
+    fields.planFinish = item.deadline || '';
+  }
+  const additions = plan.plan.additions.map((row) => ({
+    ...row,
+    key: randomUUID(),
+    stamp,
+    ...(row.schema31 && {
+      planStart: live.get(row.id)?.estStarted || '',
+      planFinish: live.get(row.id)?.deadline || '',
+    }),
+  }));
+  return {
+    updates: Array.from(updates.values()),
+    additions,
+    ...(plan.plan.directory && { directory: plan.plan.directory }),
+  };
 }
 // 复核目标文件的行身份、层级、更新字段及不应改变的内容。汇总日期由 Project 计算，
 // 不将其当作用户改动回推。所有自定义工时列（包括父任务的原始承诺）仍须逐项相符。
-function verifyPlan(result, before, changes) {
+function verifyPlan(result, before, changes, projection) {
   const rows = result?.rows;
   check(
     Array.isArray(rows) && rows.length === before.length + changes.additions.length,
@@ -607,6 +981,7 @@ function verifyPlan(result, before, changes) {
     '副本行号无效或重复。'
   );
   const prior = new Set(before.map((t) => t.uid));
+  verifyForecast(result, projection, before);
   check(
     rows.filter((t) => prior.has(t.uid)).every((t, i) => t.uid === before[i].uid),
     '副本改变了已有任务顺序，已保留主计划。'
@@ -633,6 +1008,16 @@ function verifyPlan(result, before, changes) {
   let expectedLinks = changes.additions.length;
   const verify = (row, expected) => {
     const expectedSummary = expected.summary || parents.has(expected.id);
+    delete expected.native;
+    delete expected.releaseSummary;
+    if (projection && row) {
+      const calculated = projection.state[prior.has(row.uid) ? 'u' + row.uid : 'i' + row.id];
+      // 仅接受已经在 verifyForecast 中逐项比对通过的重算值。
+      for (const key of Object.keys(calculated)) {
+        if (Object.hasOwn(expected, key) && key !== 'summary' && key !== 'milestone')
+          expected[key] = row[key];
+      }
+    }
     if (expectedSummary) {
       for (const k of ['start', 'finish', 'actual', 'percent']) delete expected[k];
       expected.summary = true;
@@ -687,15 +1072,29 @@ function baseline(job, linked, current, stamp) {
     const prior = job.base.bindings[id];
     if (deferred.has(id)) {
       check(prior, '被跳过的任务缺少原记录，请重新核对。');
-      bindings[id] = { remote: prior.remote, local: { ...prior.local, stamp } };
+      bindings[id] = { ...prior, local: { ...prior.local, stamp } };
     } else {
       const remote = current.get(id);
       check(remote, '无法核实任务 #' + id + ' 的最新状态，保留原计划。');
       bindings[id] = { local: localCopy(row), remote };
+      if (
+        row.schema31 &&
+        row.resourceAccount &&
+        row.owner !== row.resourceAccount &&
+        (prior?.local?.owner !== row.owner || prior?.local?.ownerOverride)
+      )
+        bindings[id].local.ownerOverride = true;
+      const evidence = completedBy(remote);
+      if (evidence) bindings[id].lastCompletion = { account: evidence, at: remote.finishedDate || '' };
+      else if (prior?.lastCompletion) bindings[id].lastCompletion = prior.lastCompletion;
     }
   }
   // 终态或暂停期间，仅接收执行状态。将被暂缓的计划字段留到允许操作时再核对。
-  const held = { name: 'name', start: 'estStarted', finish: 'deadline', estimate: 'estimate', owner: null };
+  for (const id of job.plan.suspendedParents || []) {
+    if (job.base.bindings[id] && bindings[id])
+      bindings[id].local.summary = job.base.bindings[id].local.summary;
+  }
+  const held = { name: 'name', start: 'estStarted', finish: 'deadline', estimate: 'estimate' };
   for (const { id, field } of job.plan.heldFields || []) {
     const prior = job.base.bindings[id],
       next = bindings[id];
@@ -703,9 +1102,100 @@ function baseline(job, linked, current, stamp) {
     next.local[field] = prior.local[field];
     const key = held[field];
     if (key) next.remote = { ...next.remote, [key]: prior.remote[key] };
+    if (
+      prior.schedule?.fields.includes(field) &&
+      linked.get(id)?.[field] === prior.schedule.after[field] &&
+      current.get(id)?.[key] === prior.remote[key] &&
+      !['done', 'closed', 'cancel'].includes(current.get(id)?.status)
+    ) {
+      next.schedule ??= { fields: [], after: { ...prior.schedule.after } };
+      next.schedule.fields.push(field);
+    }
+  }
+  // 暂缓的后续日期单独携带。下一轮以未变更前的当地日期作为比较依据。
+  for (const entry of job.plan.pendingDates || []) {
+    const ref = bindings[entry.id];
+    const prior = job.base.bindings[entry.id];
+    check(ref && prior, '待发布日期的原始任务缺失。');
+    ref.schedule = { fields: entry.fields, after: entry.after };
+    for (const k of entry.fields) {
+      ref.local[k] = prior.local[k];
+      const remoteKey = k === 'start' ? 'estStarted' : 'deadline';
+      ref.remote[remoteKey] = prior.remote[remoteKey];
+    }
   }
   check(Object.keys(bindings).length > 0, '没有可以同步的绑定，未替换主计划。');
   return { stamp, bindings, mapping: job.mapping };
+}
+
+// 创建子项后禅道会重算已知父项。允许有子明细依据的汇总更新，不放宽其他任务的并发校验。
+async function refreshParents(ctx, job, remote, parents, receipts, createdIds) {
+  for (const id of parents) {
+    const before = remote.get(id);
+    check(before, '无法确认父任务 #' + id + ' 的原始记录。');
+    const after = await task(ctx, id, before.execution);
+    const children = [...remote.values()].filter((t) => String(t.parent) === id);
+    const included = children.filter(
+      (t) => t.status !== 'cancel' && !['cancel', 'canceled', 'cancelled'].includes(t.closedReason)
+    );
+    const sum = (list, k) => list.reduce((a, t) => a + Number(t[k]), 0);
+    const stable = fields(before, [
+      'name',
+      'assignedTo',
+      'type',
+      'execution',
+      'pri',
+      'status',
+      'realStarted',
+      'finishedDate',
+      'finishedBy',
+      'closedBy',
+    ]);
+    check(
+      matches(after, stable) &&
+        !validId(after.parent) &&
+        children.length &&
+        (after.isParent === '1' || after.parent === '-1'),
+      '父任务 #' + id + ' 的身份或处理状态在提交期间发生变化，请重新核对。'
+    );
+    const okDates =
+      [before.estStarted, ...children.map((t) => t.estStarted)].includes(after.estStarted) &&
+      [before.deadline, ...children.map((t) => t.deadline)].includes(after.deadline);
+    const eqSum = (items, k) => equal(k, after[k], sum(items, k));
+    check(
+      okDates &&
+        eqSum(included, 'left') &&
+        (eqSum(children, 'consumed') || eqSum(included, 'consumed')) &&
+        (eqSum(children, 'estimate') || eqSum(included, 'estimate')),
+      '父任务 #' + id + ' 的工时或排期与明细不符，请检查权限、未核实的子任务和已耗历史。'
+    );
+    if (typeof ctx.api.childrenOf === 'function') {
+      const listed = await ctx.api.childrenOf(id);
+      if (listed !== null)
+        check(
+          Array.isArray(listed) &&
+            listed.every((c) => String(c.execution) === after.execution && String(c.parent) === id) &&
+            hash(listed.map((c) => String(c.id)).sort()) === hash(children.map((t) => t.id).sort()),
+          '父任务 #' + id + ' 出现未核实的子任务，请重新检查。'
+        );
+    }
+    const uid = job.base.bindings[id]?.local.uid ?? [...createdIds].find(([, n]) => n === id)?.[0];
+    check(uid, '父任务 #' + id + ' 缺少主计划原行。');
+    remote.set(id, after);
+    const receipt = receipts.find((r) => r.id === id);
+    if (receipt) receipt.remote = after;
+    else receipts.push({ id, uid, kind: 'aggregate', remote: after });
+  }
+}
+
+// 首发的离线预演与正式提交前使用同一清单。执行编号和最终父编号在站点返回后才有。
+export function publicationShape(plan) {
+  return plan.creates.map(({ uid, parentUid, group, body }) => ({
+    uid,
+    parentUid: parentUid || 0,
+    group: !!group,
+    ...fields(body, ['name', 'type', 'assignedTo', 'estimate', 'estStarted', 'deadline']),
+  }));
 }
 
 async function execute(ctx, s, job, onProgress) {
@@ -747,6 +1237,12 @@ async function execute(ctx, s, job, onProgress) {
       const after = await task(ctx, id, op.execution);
       check(submittedValues(remote.get(id), after), '上次返回的任务 #' + id + ' 已变化，请重新核对。');
       record(s, run, { ...op, id, remote: confirmed, phase: 'verified' });
+    }
+    if (plan.staffing?.added?.length) {
+      report(0, '核实参与人员及项目团队');
+      await guard(true);
+      await applyTeam(ctx, plan.staffing);
+      await guard(true);
     }
     const progress = async () => {
       report(created + updated, '已核实 ' + (created + updated) + ' / ' + (total - 2) + ' 条禅道写入');
@@ -801,13 +1297,47 @@ async function execute(ctx, s, job, onProgress) {
       remote.set(id, after);
       receipts.push(receipt);
       updated++;
+      if (body.estimate !== undefined && Object.hasOwn(rows.get(uid), 'workPercent')) {
+        const left = live.status === 'wait' && !Number(live.consumed) ? body.estimate : live.left;
+        check(
+          equal('left', after.left, left) && equal('consumed', after.consumed, live.consumed),
+          '禅道已更新估算，但任务 #' +
+            id +
+            ' 的剩余或已耗与试算不同。请重新检查原生进度，已核实的更新不会重复发送。'
+        );
+      }
       await progress();
     }
-    for (const { uid, body } of plan.creates) {
+    const createdIds = new Map(recover.links.map((link) => [link.op.uid, link.id]));
+    const parents = new Set();
+    for (const action of plan.creates) {
+      const { uid, group, parentUid } = action;
+      const body = { ...action.body };
       const row = rows.get(uid);
-      verifyBody(body, [...writeFields, 'type', 'executionID']);
+      if (parentUid) {
+        const parent = createdIds.get(parentUid) || rows.get(parentUid)?.id;
+        check(
+          validId(parent) && row?.parentUid === parentUid && (!body.parent || String(body.parent) === parent),
+          '不能确认原父任务编号，不会创建独立任务。'
+        );
+        const p = remote.get(parent);
+        check(
+          p &&
+            p.execution === String(body.executionID) &&
+            ['wait', 'doing'].includes(p.status) &&
+            !validId(p.parent),
+          '父任务已不可写或不支持再拆分。'
+        );
+        if (!parents.has(parent)) {
+          const now = await task(ctx, parent, p.execution);
+          check(submittedValues(p, now), '父任务在预览后发生变化，请先核实后再拆分。');
+        }
+        body.parent = parent;
+        parents.add(parent);
+      } else check(!body.parent, '父任务信息没有通过层级核对。');
+      verifyBody(body, [...writeFields, 'type', 'executionID', 'parent']);
       check(
-        unbound(row) &&
+        unbound(row, group) &&
           !job.base.bindings[row.id] &&
           validId(body.executionID) &&
           Object.values(mapping).includes(String(body.executionID)),
@@ -816,6 +1346,14 @@ async function execute(ctx, s, job, onProgress) {
       const op = {
         batch: run.batch,
         kind: 'create',
+        ...(group && { group: true }),
+        rowDefaults: fields(plan.adjustments?.find((e) => e.uid === uid)?.fields || {}, [
+          'owner',
+          'type',
+          'estimate',
+          'vendor',
+          'vendorHours',
+        ]),
         uid,
         key: randomUUID(),
         name: row.name,
@@ -830,6 +1368,8 @@ async function execute(ctx, s, job, onProgress) {
         response = await ctx.api.createTask(body);
       } catch (error) {
         if (refused(error)) record(s, run, { ...op, phase: 'rejected' });
+        else if (validId(error.id) && !remote.has(String(error.id)))
+          record(s, run, { ...op, id: String(error.id), phase: 'received' });
         throw error;
       }
       const id = String(response?.id);
@@ -850,13 +1390,19 @@ async function execute(ctx, s, job, onProgress) {
       record(s, run, receipt);
       remote.set(id, after);
       receipts.push(receipt);
+      createdIds.set(uid, id);
       created++;
       await progress();
     }
     await guard(true);
+    if (parents.size || plan.pushes.some((p) => validId(remote.get(p.id)?.parent))) {
+      for (const p of plan.pushes)
+        if (validId(remote.get(p.id)?.parent)) parents.add(String(remote.get(p.id).parent));
+      await refreshParents(ctx, job, remote, parents, receipts, createdIds);
+    }
     report(total - 2, '将核实后的变更写入 Project 副本');
     const stamp = randomUUID();
-    const changes = targetForPlan(job, stamp, receipts, recover.links);
+    const changes = targetForPlan(job, stamp, receipts, recover.links, remote);
     const saved = await ctx.office.writePlan(backup, target, changes);
     check(readBytes(backup).sha === source.sha, '写入前的备份已改变，停止替换主计划。');
     const candidate = readBytes(target).sha;
@@ -865,7 +1411,7 @@ async function execute(ctx, s, job, onProgress) {
       hash(saved.rows.map(localCopy)) === hash(result.rows.map(localCopy)),
       '副本写入与读回结果不符，未替换主计划。'
     );
-    const linked = verifyPlan(result, job.rows, changes);
+    const linked = verifyPlan(result, job.rows, changes, job.projection);
     report(total - 1, '核对主计划、绑定与禅道最新状态');
     const final = index(await currentTasks(ctx, mapping, job.base, []), 'id');
     const deferred = new Set(plan.deferredIds || []);
@@ -885,6 +1431,7 @@ async function execute(ctx, s, job, onProgress) {
       );
     }
     const next = baseline(job, linked, final, stamp);
+    const visible = withPeople(result.rows, next.bindings);
     const totals = {
       created,
       updated,
@@ -896,11 +1443,12 @@ async function execute(ctx, s, job, onProgress) {
     next.receipt = {
       ...totals,
       batch: run.batch,
-      rows: result.rows.map((row) =>
-        fields(
-          row,
-          localKeys.filter((k) => k !== 'key' && k !== 'stamp')
-        )
+      projectSummary: publicSummary(result.projectSummary),
+      delays: delaysFor(visible, ctx.today),
+      pendingSchedule: (plan.pendingDates || []).length + (plan.suspendedCreates || []).length,
+      decisions: plan.items.filter((i) => i.kind === 'record' || i.field === 'owner').map(decisionFields),
+      rows: visible.map((row) =>
+        fields(row, [...localKeys.filter((k) => k !== 'key' && k !== 'stamp'), ...peopleKeys, 'predecessors'])
       ),
       issues: issues.map((i) => fields(i, ['kind', 'uid', 'id', 'name', 'reason', 'field', 'execution'])),
     };
@@ -913,7 +1461,11 @@ async function execute(ctx, s, job, onProgress) {
       ok: true,
       ...totals,
       backup,
-      rows: result.rows,
+      rows: visible,
+      projectSummary: publicSummary(result.projectSummary),
+      decisions: next.receipt.decisions,
+      delays: next.receipt.delays,
+      pendingSchedule: next.receipt.pendingSchedule,
       stamp,
       lastSync,
       issues,

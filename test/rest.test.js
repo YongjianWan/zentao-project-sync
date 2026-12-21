@@ -125,7 +125,9 @@ test('三方比对快照处理日期、工时、缺完成度、百分号和指�
   assert.equal(s.left, '6');
   assert.equal(s.progress, '25');
   assert.equal(snapshot({ ...task, progress: '99%' }).progress, '99');
-  assert.equal(snapshot({ ...task, status: 'done' }).progress, '100');
+  assert.equal(snapshot({ ...task, status: 'done', left:0 }).progress, '100');
+  assert.equal(snapshot({ ...task, status: 'done', left:6 }).progress, '25');
+  assert.equal(snapshot({ ...task, status: 'closed', closedReason:'done', left:6 }).progress, '25');
   assert.equal(snapshot({ ...task, left: 0.01, consumed: 8 }).progress, '99');
   assert.equal(snapshot({ ...task, left: 0, consumed: 0 }).progress, '0');
   for (const invalid of [{ estimate: '-1' }, { consumed: 'abc' }, { left: NaN }, { progress: 101 },

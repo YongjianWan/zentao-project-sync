@@ -139,7 +139,9 @@ try {
   assert.equal(await p.locator('button.diffrow').count(), 1);
   await p.click('button.diffrow');
   await p.waitForSelector('#dialog[open]');
-  assert.ok((await p.locator('#dialog').innerText()).includes('责任人'));
+  const problem = await p.locator('#dialog').innerText();
+  assert.match(problem, /交付 320/);
+  assert.match(problem, /未找到计划负责人|没有找到计划责任人/);
   await capture('issue');
   await tap('close');
   await tap('confirm');

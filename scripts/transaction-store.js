@@ -428,7 +428,13 @@ export function lastReceipt(ctx) {
   try {
     const s = scope(ctx, false);
     const { head, pending } = references(s);
-    if (head?.owner !== s.owner || (pending && pending.owner !== s.owner) || !head.receipt) return null;
+    if (
+      head?.owner !== s.owner ||
+      (pending && pending.owner !== s.owner) ||
+      !head.receipt ||
+      (s.file && !sameFile(s.file, head.file))
+    )
+      return null;
     const { batch, ...details } = head.receipt;
     const backup = original(s, batch);
     return {

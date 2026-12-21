@@ -376,7 +376,10 @@ test('按字段三方比对，同一任务上的独立排期和执行更新可�
       realStarted: '2027-01-05 09:00:00',
     },
   });
-  const p = evaluate(ctx);
+  const first = evaluate(ctx);
+  assert.ok(first.blocked);
+  assert.equal(of(first, 'conflict')[0].projectAction, 'keep');
+  const p = answer(ctx, 'project', first);
   assert.equal(issue(p), '');
   assert.deepEqual(p.pushes, [{ uid: 1, id: '101', body: { name: '正式名称', estimate: 14 } }]);
   assert.deepEqual(p.updates, [
@@ -451,10 +454,14 @@ test('交叉改期造成开始晚于结束或越界时禁止更新整行', () =>
 
 test('关闭、取消和待验收任务不会被改派或复用，当前处理人和计划责任人独立', () => {
   for (const status of ['done', 'closed', 'cancel']) {
-    const p = preflight({
+    const ctx = booked({
       file: { owner: 'xu', name: '新工作' },
       server: { status, assignedTo: status === 'done' ? 'chen' : 'closed' },
     });
+    const initial = evaluate(ctx);
+    assert.equal(initial.blocked, true);
+    assert.equal(of(initial, 'conflict')[0].options.includes('zentao'), false);
+    const p = answer(ctx, 'project', initial);
     assert.deepEqual(p.pushes, []);
     assert.equal(p.updates[0].fields.owner, undefined);
     assert.equal(p.updates[0].fields.assignee, status === 'done' ? 'chen' : '');
@@ -468,7 +475,7 @@ test('关闭、取消和待验收任务不会被改派或复用，当前处理�
   assert.deepEqual(answer(conflict, 'project').pushes[0].body, { assignedTo: 'chen' });
   const keep = answer(conflict, 'zentao');
   assert.equal(keep.pushes.length, 0);
-  assert.deepEqual(keep.updates[0].fields, { assignee: 'xu' });
+  assert.deepEqual(keep.updates[0].fields, { owner: 'xu', assignee: 'xu' });
 });
 
 test('任务暂停、继续、完成、激活、取消及关闭反馈专列均来自禅道，手改完成度不发送动作', () => {
@@ -480,10 +487,11 @@ test('任务暂停、继续、完成、激活、取消及关闭反馈专列均�
     cancel: '已取消',
     closed: '已关闭',
   })) {
-    const p = preflight({
+    const ctx = booked({
       file: { status: '擅自改动', progress: 100, consumed: 100, percent: 100 },
       server: { status },
     });
+    const p = answer(ctx, 'project');
     assert.deepEqual(p.pushes, []);
     assert.deepEqual(p.updates[0].fields, { status: label, progress: 0, consumed: 0 });
   }
@@ -492,7 +500,8 @@ test('任务暂停、继续、完成、激活、取消及关闭反馈专列均�
     99,
   );
   assert.equal(executionFields(site(101, { progress: '38%' })).progress, 38);
-  assert.equal(executionFields(site(101, { progress: '', status: 'done' })).progress, 100);
+  assert.equal(executionFields(site(101, { progress: '', status: 'done', left: 0 })).progress, 100);
+  assert.equal(executionFields(site(101, { progress: '', status: 'done', consumed: 2, left: 6 })).progress, 25);
 });
 
 test('失真执行记录不得写入，保留原历史', () => {
@@ -692,7 +701,10 @@ test('独立、孤儿、循环及错误层级不得通过匹配相似名称回�
 test('已经完成的子任务，当前验收人不会自动成为计划责任人', () => {
   const ctx = split();
   Object.assign(ctx.current[1], { status: 'done', assignedTo: 'chen', progress: 100, left: 0 });
-  const p = evaluate(ctx);
+  ctx.current[0].left = 12;
+  const first = evaluate(ctx);
+  assert.match(of(first, 'warning')[0].reason, /完成人/);
+  const p = answer(ctx, 'accept', first);
   assert.equal(p.additions[0].owner, '');
   assert.equal(p.additions[0].assignee, 'chen');
 });
@@ -847,7 +859,11 @@ test('1,024 种独立改名、改期、改估算、改派和冲突解决组合�
       assert.equal(String(local[field]), String(remote[siteField]));
     }
     assert.equal(local.assignee, remote.assignedTo);
-    assert.equal(local.owner, ctx.rows[0].owner);
+    const owner = of(first, 'conflict').find((i) => i.field === 'owner');
+    assert.equal(
+      local.owner,
+      owner && choices[owner.code] === 'zentao' ? ctx.current[0].assignedTo : ctx.rows[0].owner,
+    );
   }
 });
 
@@ -907,15 +923,18 @@ test('拆分时封闭父项与仍在进行的子项不能混用，缺少指派�
 
 test('终态或暂停后的执行反馈正常回流，待处理的计划变动不随批次遗失', () => {
   for (const status of ['pause', 'done', 'closed', 'cancel']) {
-    const p = preflight({
+    const ctx = booked({
       file: { name: '本地名字', start: '2027-01-03', finish: '2027-01-10', estimate: 20, owner: '离职账号' },
       server: { status, name: '远程名字', assignedTo: status === 'closed' ? 'closed' : 'chen' },
     });
+    const initial = evaluate(ctx);
+    assert.equal(initial.blocked, true);
+    const p = answer(ctx, 'project', initial);
     assert.deepEqual(p.pushes, []);
     assert.deepEqual(p.deferredIds, []);
     assert.deepEqual(
       p.heldFields.map((i) => i.field),
-      ['name', 'start', 'finish', 'estimate', 'owner'],
+      ['name', 'start', 'finish', 'estimate'],
     );
     assert.equal(p.updates[0].fields.assignee, status === 'closed' ? '' : 'chen');
     assert.ok(p.updates[0].fields.status);

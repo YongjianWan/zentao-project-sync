@@ -297,6 +297,9 @@ test('本机 HTTP 模拟站点贯穿登录、任务发布、真实断开连接�
     left: 6,
     realStarted: '2026-12-07 10:00:00',
   });
+  const changePerson = await prepare(ctx);
+  assert.equal(coded(changePerson).projectAction, 'keep');
+  answer(ctx, changePerson, 'project');
   await post();
   assert.equal(site.writes.length, 2);
   assert.equal(site.writes[1].route, '/tasks/200');
@@ -541,6 +544,10 @@ test('同一份计划日常追加、责任人改派、执行反馈、暂停与�
     consumed: '8',
     finishedDate: '2026-12-09 17:00:00',
   });
+  const unknown = await prepare(ctx);
+  assert.equal(coded(unknown).field, 'owner');
+  assert.deepEqual(coded(unknown).options, ['project', 'skip']);
+  answer(ctx, unknown, 'project');
   await post();
   assert.equal(rows()[1].owner, 'dev');
   assert.equal(rows()[1].assignee, '');
@@ -1097,6 +1104,9 @@ test('创建后未读回就发生改派与计划变更，核实原候选后只�
   assert.equal(p.canApply, false);
   assert.match(coded(p).code, /^tx\.received\./);
   answer(ctx, p);
+  const owner = await prepare(ctx);
+  assert.equal(coded(owner).field, 'owner');
+  ctx.choices[coded(owner).code] = 'project';
   const result = await post();
   assert.equal(result.recovered, 1);
   assert.equal(rows()[0].finish, '2026-12-12');
@@ -1142,4 +1152,176 @@ test('唯一编号无法核实或新建类型被改变时，不写入错误绑�
   await post();
   assert.equal(writes.length, 1);
   await clean();
+});
+
+test('断线新建未核实时已转派、完成且关闭，确认编号不等于同意改人', async (t) => {
+  const { ctx, tasks, api, post, rows, writes, clean } = scene(t);
+  const actual = api.getTask;
+  api.getTask = async () => {
+    throw interrupted();
+  };
+  await assert.rejects(post(), /中断/);
+  api.getTask = actual;
+  Object.assign(tasks.get('101'), {
+    assignedTo: 'closed',
+    finishedBy: 'test',
+    closedBy: 'dev',
+    status: 'closed',
+    closedReason: 'done',
+    realStarted: '2026-12-09 09:00:00',
+    finishedDate: '2026-12-09 18:00:00',
+    consumed: '8',
+    left: '0',
+    progress: '100',
+  });
+  const checkID = await prepare(ctx);
+  assert.match(coded(checkID).code, /^tx\.received/);
+  answer(ctx, checkID);
+  const people = await prepare(ctx),
+    owner = coded(people);
+  assert.equal(owner.field, 'owner');
+  assert.equal(owner.finishedBy, 'test');
+  ctx.choices[owner.code] = 'skip';
+  assert.equal((await prepare(ctx)).canApply, false);
+  ctx.choices[owner.code] = 'zentao';
+  const after = await post();
+  assert.equal(after.recovered, 1);
+  assert.equal(writes.length, 1);
+  assert.equal(rows()[0].owner, 'test');
+  assert.equal(rows()[0].assignee, '');
+  assert.equal(lastReceipt(ctx).rows[0].finishedBy, 'test');
+  assert.equal(rows()[0].consumed, 8);
+  await clean();
+});
+
+test('改派选择保留后，进行中报工不重复询问，换人完成须重新核实，关闭同次完成不重问', async (t) => {
+  const { ctx, tasks, rows, post, clean, writes } = scene(t);
+  await post();
+  const task = tasks.get('101');
+  task.assignedTo = 'test';
+  const p = await prepare(ctx);
+  assert.equal(coded(p).projectAction, 'keep');
+  answer(ctx, p, 'project');
+  await post();
+  await clean();
+  assert.equal(rows()[0].owner, 'dev');
+  assert.equal(rows()[0].assignee, 'test');
+  Object.assign(task, {
+    status: 'doing',
+    realStarted: '2026-12-08 09:00:00',
+    consumed: '2',
+    left: '6',
+    progress: '25',
+  });
+  await post();
+  await clean();
+  Object.assign(task, {
+    status: 'done',
+    assignedTo: 'dev',
+    finishedBy: 'test',
+    finishedDate: '2026-12-08 18:00:00',
+    consumed: '8',
+    left: '0',
+    progress: '100',
+  });
+  const done = await prepare(ctx);
+  assert.equal(coded(done).source, 'finishedBy');
+  answer(ctx, done, 'project');
+  await post();
+  await clean();
+  Object.assign(task, { status: 'closed', assignedTo: 'closed', closedBy: 'dev', closedReason: 'done' });
+  const latest = await post();
+  assert.equal(latest.rows[0].owner, 'dev');
+  assert.equal(latest.rows[0].finishedBy, 'test');
+  assert.equal(latest.rows[0].closedBy, 'dev');
+  assert.equal(latest.rows[0].assignee, '');
+  assert.equal(writes.length, 1);
+  await clean();
+  Object.assign(task, {
+    status: 'doing',
+    assignedTo: 'dev',
+    finishedBy: '',
+    finishedDate: '',
+    closedBy: '',
+    closedReason: '',
+    left: '2',
+    progress: '80',
+  });
+  const again = await post();
+  assert.equal(again.rows[0].priorFinishedBy, 'test');
+  assert.equal(again.rows[0].finishedBy, '');
+  await clean();
+});
+
+test('空的列表完成人可由授权详情补证，详情不可见则只能核实保留或暂缓', async (t) => {
+  const { ctx, tasks, api, post, clean } = scene(t);
+  await post();
+  Object.assign(tasks.get('101'), {
+    status: 'closed',
+    assignedTo: 'closed',
+    left: '0',
+    consumed: '8',
+    realStarted: '2026-12-08 08:00:00',
+    finishedDate: '2026-12-08 17:00:00',
+    progress: '100',
+  });
+  const get = api.getTask;
+  api.getTask = async () => {
+    throw Object.assign(new Error('受限'), { http: 403 });
+  };
+  const hidden = await prepare(ctx);
+  assert.deepEqual(coded(hidden).options, ['project', 'skip']);
+  assert.equal(hidden.canApply, false);
+  api.getTask = async (id) => ({ ...(await get(id)), finishedBy: 'test', ownerEvidence: 'finishedBy' });
+  const verified = await prepare(ctx);
+  assert.equal(coded(verified).finishedBy, 'test');
+  answer(ctx, verified, 'zentao');
+  const result = await post();
+  assert.equal(result.rows[0].owner, 'test');
+  assert.equal(result.rows[0].finishedBy, 'test');
+  await clean();
+});
+
+test('交接保留完成人和原决策，切换到其他文件时不混用上次报告', async (t) => {
+  const { root, ctx, tasks, post, clean } = scene(t);
+  await post();
+  Object.assign(tasks.get('101'), {
+    status: 'done',
+    assignedTo: 'dev',
+    finishedBy: 'test',
+    consumed: '8',
+    left: '0',
+    realStarted: '2026-12-09 08:00:00',
+    finishedDate: '2026-12-09 17:00:00',
+    progress: '100',
+  });
+  answer(ctx, await prepare(ctx), 'project');
+  await post();
+  await clean();
+  const receipt = lastReceipt(ctx);
+  assert.equal(receipt.rows[0].finishedBy, 'test');
+  assert.equal(lastReceipt({ ...ctx, file: path.join(root, '其他计划.mpp') }), null);
+  const copy = path.join(root, '接收人计划.mpp');
+  fs.copyFileSync(ctx.file, copy);
+  const receiving = {
+    ...ctx,
+    dir: path.join(root, 'handoff-folder'),
+    file: copy,
+    owner: 'mgr2',
+    handoff: await exportHandoff(ctx),
+    choices: {},
+  };
+  const receive = await prepare(receiving);
+  assert.match(coded(receive).code, /^tx\.handoff/);
+  answer(receiving, receive);
+  const approved = await prepare(receiving);
+  assert.equal(approved.counts.pull, 0);
+  assert.equal(approved.items.find((i) => i.name === '接收主计划')?.kind, 'record');
+  const r = await post(receiving);
+  assert.equal(r.rows[0].owner, 'dev');
+  assert.equal(r.rows[0].finishedBy, 'test');
+  delete receiving.handoff;
+  const same = await prepare(receiving);
+  assert.equal(same.canApply, false);
+  assert.equal(same.blocked, false);
 });

@@ -62,6 +62,8 @@ function nodeFiles() {
       'docs/Product-Design-Spec.md',
       'docs/接口契约.md',
       'docs/开发任务.md',
+      'docs/项目现状与沟通确认记录.md',
+      'docs/验收记录.md',
       'docs/设计系统.md',
       'dev/build.js',
       'dev/test.js',
@@ -72,6 +74,10 @@ function nodeFiles() {
       'dev/mock-site.js',
       'dev/compat-v2.js',
       'dev/office-verify.js',
+      ...sources('dev', /^(?:office-31[a-z0-9-]*|fixture31|browser31[a-z0-9-]*)\.(?:js|ps1)$/),
+      'dev/office-native301.ps1',
+      'dev/office-native301.js',
+      'dev/office-boundary301.js',
       'dev/office-fixtures.ps1',
       'dev/office-templates.ps1',
       'dev/edit-example.ps1',
@@ -105,7 +111,7 @@ function buildExe() {
       '--no-compile-autoload-bunfig',
       '--windows-hide-console',
       '--windows-title=Hexu Project Sync',
-      '--windows-version=3.0.0.0',
+      '--windows-version=3.1.0.0',
       '--windows-icon=' + ico,
     ];
     if (fs.existsSync(bin)) {
@@ -203,6 +209,6 @@ function buildZip(name, entries) {
 fs.mkdirSync(dist, { recursive: true });
 if (!process.argv.includes('--node-only') && !process.argv.includes('--package-only')) buildExe();
 if (!process.argv.includes('--exe-only')) {
-  buildZip('合序-3.0.0-源码与测试.zip', nodeFiles());
-  if (!process.argv.includes('--node-only')) buildZip('合序-3.0.0-Windows-x64.zip', [exe, ...shared]);
+  buildZip('合序-3.1.0-源码与测试.zip', nodeFiles());
+  if (!process.argv.includes('--node-only')) buildZip('合序-3.1.0-Windows-x64.zip', [exe, ...shared]);
 }
