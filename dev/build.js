@@ -13,6 +13,7 @@ import { ROOT } from '../scripts/config.js';
 
 const dist = path.join(ROOT, 'dist', 'hexu');
 const exe = '合序.exe';
+const engine = process.argv.includes('--desktop-engine');
 const shared = [
   'README.md',
   'SKILL.md',
@@ -66,10 +67,18 @@ function nodeFiles() {
       'docs/验收记录.md',
       'docs/设计系统.md',
       'dev/build.js',
+      'dev/build-windows.js',
+      'dev/desktop-smoke.js',
+      'dev/desktop-tray-check.js',
+      'dev/desktop-tray-check.cs',
+      'dev/desktop-directory.js',
+      'dev/desktop-bridge-check.js',
+      ...sources('windows', /\.(?:cs|config|manifest|wxs|md|txt|ps1)$/),
       'dev/test.js',
       'dev/browser-studio.js',
       'dev/browser-load.js',
       'dev/studio-fixture.js',
+      'dev/fixture31-workspace.js',
       'dev/studio-office.js',
       'dev/mock-site.js',
       'dev/compat-v2.js',
@@ -109,9 +118,9 @@ function buildExe() {
       '--target=bun-windows-x64',
       '--no-compile-autoload-dotenv',
       '--no-compile-autoload-bunfig',
-      '--windows-hide-console',
+      ...(engine ? [] : ['--windows-hide-console']),
       '--windows-title=Hexu Project Sync',
-      '--windows-version=3.1.0.0',
+      '--windows-version=3.1.6.0',
       '--windows-icon=' + ico,
     ];
     if (fs.existsSync(bin)) {
@@ -119,14 +128,16 @@ function buildExe() {
       flags.push('--compile-executable-path=' + compiler);
     }
     fs.copyFileSync(path.join(ROOT, 'assets/hexu.ico'), ico);
-    const from = JSON.stringify(path.join(ROOT, 'scripts/studio.js').replaceAll('\\', '/'));
+    const from = JSON.stringify(path.join(ROOT, engine ? 'scripts/windows-host.js' : 'scripts/studio.js').replaceAll('\\', '/'));
     fs.writeFileSync(
       app,
-      'import {launch} from ' +
+      (engine ? 'import {serveDesktop} from ' : 'import {launch} from ') +
         from +
         ';\nglobalThis.hexuResources=' +
         JSON.stringify(resources) +
-        ';\nlaunch().catch(e=>{console.error(e.message);process.exitCode=1});'
+        (engine
+          ? ";\nif(process.argv.includes('--version'))console.log('3.1.6');else serveDesktop().then(()=>process.exit(0),()=>process.exit(1));"
+          : ';\nlaunch().catch(e=>{console.error(e.message);process.exitCode=1});')
     );
     execFileSync(bin, [...flags, '--outfile=' + out, app], {
       cwd: ROOT,
@@ -140,7 +151,7 @@ function buildExe() {
     }).trim();
     if (actual !== JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'))).version)
       throw new Error('构建版本不符');
-    fs.copyFileSync(out, path.join(dist, exe));
+    fs.copyFileSync(out, path.join(dist, engine ? 'Hexu.Service.exe' : exe));
   } finally {
     for (const target of [out, app, ico, compiler]) if (fs.existsSync(target)) fs.unlinkSync(target);
     fs.rmdirSync(staging);
@@ -208,7 +219,7 @@ function buildZip(name, entries) {
 
 fs.mkdirSync(dist, { recursive: true });
 if (!process.argv.includes('--node-only') && !process.argv.includes('--package-only')) buildExe();
-if (!process.argv.includes('--exe-only')) {
-  buildZip('合序-3.1.0-源码与测试.zip', nodeFiles());
-  if (!process.argv.includes('--node-only')) buildZip('合序-3.1.0-Windows-x64.zip', [exe, ...shared]);
+if (!process.argv.includes('--exe-only') && !engine) {
+  buildZip('合序-3.1.6-源码与测试.zip', nodeFiles());
+  if (!process.argv.includes('--node-only')) buildZip('合序-3.1.6-传统网页启动版.zip', [exe, ...shared]);
 }

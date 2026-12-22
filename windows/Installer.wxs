@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="FB40EFF0-B9F1-43D0-B927-EB0BF1679401" Name="合序 3.1.6 测试版" Language="2052" Codepage="936" Version="3.1.6"
+           Manufacturer="合序" UpgradeCode="CE80A639-1738-4252-B197-00CEB26AE84B">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited"
+             Platform="x64" SummaryCodepage="936" Description="合序 · 项目同步助手" />
+    <MajorUpgrade DowngradeErrorMessage="当前用户已有更新版本的合序。" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="medium" />
+    <Condition Message="请在 64 位 Windows 10 或 Windows 11 上安装合序。">Installed OR VersionNT64 &gt;= 603</Condition>
+    <Icon Id="Hexu.ico" SourceFile="assets\hexu.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="Hexu.ico"/>
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLDIR"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="INSTALLDIR" Name="HexuDesktop">
+            <Directory Id="ENGINE" Name="engine" />
+            <Directory Id="LICENSES" Name="licenses" />
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder"/>
+      <Directory Id="DesktopFolder"/>
+    </Directory>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="Shortcuts" Guid="04A16082-BCC4-4F2D-B108-D674DD9430FF" Win64="yes">
+        <Shortcut Id="DesktopLink" Directory="DesktopFolder" Name="合序" Target="[INSTALLDIR]合序.exe"
+                  WorkingDirectory="INSTALLDIR" Description="打开或恢复合序" Icon="Hexu.ico">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="Hexu.ProjectSync.Desktop"/>
+        </Shortcut>
+        <Shortcut Id="StartLink" Directory="ProgramMenuFolder" Name="合序" Target="[INSTALLDIR]合序.exe"
+                  WorkingDirectory="INSTALLDIR" Description="打开或恢复合序" Icon="Hexu.ico">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="Hexu.ProjectSync.Desktop"/>
+        </Shortcut>
+        <RegistryValue Root="HKCU" Key="Software\Hexu\Desktop" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="RemoveEngine" Directory="ENGINE" On="uninstall" />
+        <RemoveFolder Id="RemoveLicenses" Directory="LICENSES" On="uninstall" />
+        <RemoveFolder Id="RemoveClient" Directory="INSTALLDIR" On="uninstall" />
+      </Component>
+    </DirectoryRef>
+    <Feature Id="Application" Title="合序" Level="1">
+      <ComponentRef Id="Shortcuts" />
+      <ComponentGroupRef Id="Payload"/>
+    </Feature>
+    <UI>
+      <UIRef Id="WixUI_InstallDir"/>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="5">NOT Installed</Publish>
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="5">1</Publish>
+    </UI>
+  </Product>
+</Wix>

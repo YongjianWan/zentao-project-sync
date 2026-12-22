@@ -3,6 +3,13 @@ import http from 'node:http';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 
+export function managerProfile(account, denied = []) {
+  const rights = {};
+  for (const module of ['project', 'execution', 'task'])
+    rights[module] = denied.includes(module) ? { browse: true } : { create: true };
+  return { profile: { account, admin: false }, rights: { admin: false, rights } };
+}
+
 export async function mockSite() {
   const token = randomUUID(),
     password = randomUUID();
@@ -60,7 +67,12 @@ export async function mockSite() {
       return send({ token });
     }
     if (req.headers.token !== token || !site.access) return send({ error: 'Expired' }, 401);
-    if (route === '/zentao/api.php/v1/user') return send({ profile: { account: site.user || 'demo' } });
+    if (route === '/zentao/api.php/v1/user') {
+      if (u.searchParams.get('fields') !== 'rights') return send({ profile: { account: site.user || 'demo' } });
+      site.permissionChecks = (site.permissionChecks || 0) + 1;
+      if (req.method !== 'GET') return send({}, 405);
+      return send(site.permissionData ?? managerProfile(site.user || 'demo', site.denied), site.permissionStatus);
+    }
     if (req.method === 'GET') {
       if (route === '/projects') return site.deny ? send({}, 403) : send({ projects: site.projects });
       if (route === '/executions') {

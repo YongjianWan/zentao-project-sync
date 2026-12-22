@@ -198,6 +198,7 @@ const bound = {
     { id: '22', name: rows[3].name, status: 'doing' },
   ],
 };
+let pickerPhase = null;
 let snapshot = { ...base },
   mode = '',
   serial = 0,
@@ -354,6 +355,7 @@ function previewChanges(params) {
 }
 function respond(key, params) {
   if (key === 'state') return snapshot;
+  if (key === 'progress' && mode.startsWith('owned-')) return {ok:true, progress:pickerPhase};
   if (key === 'progress') return { ok: true, progress: { message: '正在核实模拟数据', done: 1, total: 3 } };
   assert.equal(params.session, 'simulated');
   if (key === 'plan/create') {
@@ -370,6 +372,7 @@ function respond(key, params) {
       return { ...base, selectedPlan: { ...plan('blocked').selectedPlan, issue: '请核对历史绑定和账号。' } };
     return plan('new');
   }
+  if (key === 'open' && mode === 'focus-failed') return reply(409, '未确认这份计划已在前台显示。');
   if (key === 'open') return { ok: true };
   if (key === 'inspect') {
     if (mode === 'locked') return reply(409, '主计划被占用，请保存并退出 Project 后重试。');
@@ -433,6 +436,14 @@ await page.route('**/*', async (route) => {
       ].includes(key)
     )
       return await route.fulfill({ path: path.join(ROOT, 'assets', key || 'index.html') });
+    if (mode.startsWith('owned-') && (key==='file' || key==='plan/create')) {
+      await new Promise(r=>setTimeout(r,850));
+      if (mode==='owned-cancel') return await route.fulfill({json:{ok:true,cancelled:true}});
+      pickerPhase={message:'正在写入人员　225 / 1147',done:225,total:1147};
+      await new Promise(r=>setTimeout(r,1050));
+      pickerPhase={message:'正在保存并重新打开计划副本'};
+      await new Promise(r=>setTimeout(r,900));
+    }
     const data = respond(key, req.postDataJSON() || {});
     if (mode === 'slow' && key === 'plan/create') await new Promise((r) => setTimeout(r, 600));
     return await route.fulfill(data.status ? data : { json: data });
@@ -493,6 +504,40 @@ async function shot(name, selector, widths = [1440, 1080, 881, 768, 390, 320]) {
     assert.deepEqual(check.overflow, [], name + ' 控件溢出 ' + width);
   }
   await page.setViewportSize({ width: 1440, height: 900 });
+}
+async function desktopPickers() {
+  const desktop={...plan('empty'),capabilities:{projectFirst:true,desktopShell:true}};
+  await load(desktop,'owned-cancel');
+  for (const name of ['new-plan','discover']) {
+    const complete=page.waitForResponse(r=>r.url().endsWith(name==='new-plan'?'/plan/create':'/file'));
+    await tap(name);
+    await page.waitForTimeout(550);
+    assert.equal(await $('#working').isVisible(),false,'选文件期间页面不能显示生成蒙层');
+    await complete;
+    await show('.plan-intro h2',fileName);
+    await page.waitForTimeout(100);
+  }
+  mode='owned-create';
+  await tap('new-plan');
+  await page.waitForTimeout(530);
+  assert.equal(await $('#working').isVisible(),false);
+  await page.getByText(/225 \/ 1147/).waitFor();
+  assert.equal(await $('#working progress').getAttribute('value'),'225');
+  assert.equal(await $('#working progress').getAttribute('max'),'1147');
+  await page.getByText('正在保存并重新打开计划副本').waitFor();
+  assert.equal(await $('#working progress').getAttribute('value'),null);
+  await show('.plan-opened','已生成并保存');
+  assert.equal(await $('#working').isVisible(),false);
+  mode='focus-failed';
+  await tap('plan-open');
+  await show('[role=alert]','未确认这份计划已在前台显示');
+  assert.equal(await $('.plan-opened').count(),0);
+  mode='';
+  await tap('plan-open');
+  await show('.plan-opened','已打开 Project');
+  assert.equal(await $('[role=alert]').count(),0);
+  assert.deepEqual(writes,[]);
+  console.log('PASS owned picker, cancel, progress, save, foreground confirmation and retry');
 }
 async function firstPublish() {
   await load();
@@ -606,6 +651,23 @@ async function schedule() {
   await show('#dialog[open]', '禅道截止');
   await show('#dialog[open]', '2027-01-22');
   await show('#dialog[open]', '2027-01-23');
+  // Follow the actual rendered href in a new tab. Only the synthetic origin is served.
+  const taskLink = $('#dialog[open] a[href$="/task-view-102.html"]');
+  await taskLink.waitFor({ state: 'visible' });
+  assert.equal(await taskLink.getAttribute('href'), 'https://zentao.invalid/task-view-102.html');
+  assert.equal(await taskLink.getAttribute('target'), '_blank');
+  const opened = page.waitForEvent('popup', {timeout:6000});
+  await page.context().route('https://zentao.invalid/**', (route) =>
+    route.fulfill({contentType:'text/html; charset=utf-8',body:'<title>隔离验证</title><h1>任务 #102</h1>'}));
+  await taskLink.click();
+  const detail = await opened;
+  await detail.locator('h1').waitFor({ timeout:5000 });
+  assert.equal(await detail.locator('h1').textContent(),'任务 #102');
+  assert.equal(detail.url(),'https://zentao.invalid/task-view-102.html');
+  await detail.close();
+  await page.bringToFront();
+  await show('#dialog[open]', '禅道任务 #102');
+  console.log('PASS isolated task detail, matching URL and return to unchanged dialog');
   await shot('09-dates', '#dialog[open]', [1440, 390]);
   await page.keyboard.press('Escape');
   await $('[data-act=row][data-index="2"]').click();
@@ -738,6 +800,7 @@ async function otherPaths() {
   assert.equal(await page.locator('[data-act=new-plan]').count(), 0);
 }
 try {
+  await desktopPickers();
   await firstPublish();
   await schedule();
   await otherPaths();

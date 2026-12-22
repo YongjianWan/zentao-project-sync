@@ -2,101 +2,143 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import http from 'node:http';
-import { once } from 'node:events';
-import { randomUUID } from 'node:crypto';
-import { startStudio } from '../scripts/studio.js';
-import { fixture, sampleRow } from '../dev/fixture31.js';
+import { sampleRow } from '../dev/fixture31.js';
+import { launch, publishFixture } from '../dev/fixture31-workspace.js';
 
-/** 通过本机实际 HTTP 路由检查。用户、MPP 和禅道都是测试替身，不读任何安装实例。 */
-async function launch(t) {
-  const f = fixture(t, [], { sig: true }),
-    token = randomUUID(),
-    password = randomUUID();
-  const zen = http.createServer(async (req, res) => {
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const input = JSON.parse(Buffer.concat(chunks).toString() || '{}');
-    const url = new URL(req.url, 'http://127.0.0.1');
-    const route = url.pathname.replace(/^\/api\.php\/v[12]\//, '');
-    const send = (x, status = 200) => {
-      res.writeHead(status, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(x));
-    };
-    if (route === 'tokens' && input.account === 'pm' && input.password === password) return send({ token });
-    if (req.headers.token !== token) return send({}, 401);
-    if (route === 'user') return send({ profile: { account: 'pm' } });
-    if (route === 'projects') return send({ projects: f.projects });
-    if (route === 'executions') return send({ executions: f.executions });
-    if (/^executions\/\d+\/tasks$/.test(route)) return send({ tasks: f.tasks });
-    if (/^tasks\/\d+$/.test(route)) return send({ task: await f.api.getTask(route.split('/')[1]) });
-    if (route === 'tasks' && req.method === 'POST')
-      return send({ status: 'success', ...(await f.api.createTask(input)) }, 201);
-    if (route === 'users') return send({ users: [...f.users, { account: 'outsider', realname: '外部' }] });
-    return send({}, 404);
-  });
-  zen.listen(0, '127.0.0.1');
-  await once(zen, 'listening');
-  t.after(() => {
-    zen.close();
-    zen.closeAllConnections();
-  });
-  f.site = 'http://127.0.0.1:' + zen.address().port;
-  const selected = path.join(f.root, '星港系统项目.mpp');
-  const native = {
-    available: () => true,
-    savePlan: async () => (f.cancel ? null : selected),
-    choose: async () => f.candidate || selected,
-    async open(file) {
-      assert.equal(file, selected);
-      f.opened = true;
-    },
-  };
-  const studio = await startStudio({
-    native,
-    bridge: f.office,
-    provision: f.siteApi,
-    rememberLogin: false,
-    root: path.join(f.root, 'cache'),
-  });
-  t.after(() => studio.stop());
-  let sid = '';
-  const call = async (endpoint, payload = {}) => {
-    const r = await fetch(
-      studio.url + endpoint,
-      endpoint === 'state'
-        ? {}
-        : {
-            method: 'POST',
-            headers: {
-              origin: new URL(studio.url).origin,
-              'content-type': 'application/json',
-            },
-            body: JSON.stringify({ session: sid, ...payload }),
-          }
-    );
-    const v = await r.json();
-    assert.ok(!JSON.stringify(v).includes(password) && !JSON.stringify(v).includes(token));
-    if (v.session) sid = v.session;
-    return { ...v, http: r.status };
-  };
-  const ok = async (...args) => {
-    const v = await call(...args);
-    assert.ok(v.ok, v.error);
-    return v;
-  };
-  await ok('state');
-  const login = async () => ok('login', { server: f.site, account: 'pm', password });
-  const initial = await login();
-  assert.ok(initial.capabilities.projectFirst && initial.projects.length === 0 && !initial.project);
-  function fill(data) {
-    const bytes = fs.readFileSync(selected),
-      body = JSON.parse(bytes.subarray(8).toString('utf8'));
-    body.rows = data;
-    fs.writeFileSync(selected, Buffer.concat([bytes.subarray(0, 8), Buffer.from(JSON.stringify(body))]));
-  }
-  return Object.assign(f, { call, ok, login, fill, selected });
+function latch() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
 }
+test('A、B、C 发布后按编号反复切换，文件、任务、执行和检查范围都跟随当前项目', async t => {
+  const x = await launch(t);
+  const stored = [];
+  for (const name of ['项目A', '项目B', '项目C']) stored.push(await publishFixture(x, name));
+  const writes = x.writes.length;
+  x.projects[0].name = x.projects[1].name = '同名演练项目';
+  for (const i of [1,0,2,1]) {
+    const target = stored[i];
+    const selected = await x.ok('select', { projectId: target.id });
+    assert.equal(selected.project.id, target.id);
+    assert.equal(selected.filePath, target.file);
+    assert.equal(selected.fileSelectionPending, false);
+    assert.deepEqual(selected.executions.map(e => e.id), [String(200+i)]);
+    assert.ok(!JSON.stringify(selected.projects).includes(path.basename(x.root)));
+    assert.deepEqual(selected.projects.map(p => p.localPlan.fileName), stored.map(s => path.basename(s.file)));
+    assert.ok(selected.projects.every(p => p.localPlan.state === 'linked' && p.localPlan.lastSync));
+    const inspect = await x.ok('inspect');
+    assert.deepEqual(inspect.rows.map(row => row.id), [target.task]);
+    const check = (await x.ok('preview')).preview;
+    assert.equal(check.counts.create + check.counts.push + check.counts.issue, 0);
+    assert.ok(!check.canApply);
+  }
+  x.candidate = stored[0].file;
+  const wrong = await x.call('file');
+  assert.equal(wrong.http, 409);
+  assert.match(wrong.error, /其他项目/);
+  assert.equal((await x.ok('state')).filePath, stored[1].file);
+  const failed = await x.call('select', {projectId:'999'});
+  assert.equal(failed.http, 403);
+  assert.equal((await x.ok('inspect')).rows[0].id, stored[1].task);
+  for (const s of stored) assert.deepEqual(fs.readFileSync(s.file),s.bytes);
+  assert.equal(x.writes.length,writes);
+});
+test('未关联、已移动和其他账号记录不混用同一份计划', async t => {
+  const x = await launch(t);
+  const a = await publishFixture(x, '已有项目');
+  const writes = x.writes.length;
+  x.projects.push({id:'86',name:'同名项目',status:'closed'});
+  const empty = await x.ok('select', {projectId:'86'});
+  assert.ok(!empty.fileName && !empty.active && !empty.selectedPlan && !empty.executions.length);
+  assert.equal(empty.project.localPlan.state,'unlinked');
+  x.candidate = a.file;
+  assert.equal((await x.call('file')).http,409);
+  assert.equal((await x.ok('state')).fileName,'');
+  const moved = path.join(x.root, '已移动.mpp');
+  fs.renameSync(a.file, moved);
+  const missing = await x.ok('select', { projectId:a.id });
+  assert.equal(missing.available,false);
+  assert.equal(missing.project.localPlan.state,'missing');
+  assert.equal(missing.project.localPlan.fileName,path.basename(a.file));
+  x.candidate = moved;
+  assert.equal((await x.ok('file')).filePath,moved);
+  assert.equal((await x.ok('inspect')).rows[0].id,a.task);
+  assert.equal(x.writes.length,writes);
+  await x.ok('logout');
+  const different = await x.login('chen');
+  assert.equal(different.projects.find(p => p.id === a.id).localPlan.state, 'transfer');
+  assert.ok(!JSON.stringify(different).includes(path.basename(a.file)));
+  const locked = await x.ok('select', {projectId: a.id});
+  assert.ok(locked.transfer && !locked.fileName && !locked.filePath && !locked.lastSync);
+  assert.equal(x.writes.length, writes);
+});
+test('桌面文件框取消不生成、不清空、可立即重选，重复点击不会另开一个框', async (t) => {
+  const x = await launch(t, true);
+  assert.equal((await x.ok('state')).capabilities.desktopShell, true);
+  const release = latch(), opened = latch();
+  const save = x.native.savePlan;
+  x.native.savePlan = async () => { opened.resolve(); return release.promise; };
+  const first = x.call('plan/create', { confirm: true });
+  await opened.promise;
+  const progress = () => fetch(x.studio.url + 'progress').then(r=>r.json());
+  const live = await progress();
+  assert.equal(live.busy,true);
+  assert.equal(live.progress,null);
+  assert.equal((await x.call('plan/create',{confirm:true})).http,409);
+  release.resolve(null);
+  assert.ok((await first).cancelled);
+  assert.equal((await progress()).busy,false);
+  assert.equal(fs.existsSync(x.selected),false);
+  x.native.savePlan = save;
+  await x.ok('plan/create',{confirm:true});
+  x.cancel = true;
+  assert.equal((await x.ok('file',{discover:true})).cancelled,true);
+  assert.equal((await x.ok('plan/create',{confirm:true})).cancelled,true);
+  assert.equal((await x.ok('state')).selectedPlan.fileName,path.basename(x.selected));
+  assert.equal(x.writes.length,0);
+});
+test('桌面保存前处理 Project 占用，启动失败后保留已生成文件并允许重开', async (t) => {
+  const x = await launch(t,true);
+  let reads=0;
+  const original=x.siteApi.listInternalUsers;
+  x.siteApi.listInternalUsers=async()=>{reads++;return original();};
+  x.office.assertReady=async()=>{throw Error('Project 占用');};
+  assert.match((await x.call('plan/create',{confirm:true})).error,/Project 占用/);
+  assert.equal(reads,0);
+  assert.equal(fs.existsSync(x.selected),false);
+  x.office.assertReady=async()=>{};
+  const openEditor=x.native.open;
+  x.native.open=async()=>{throw Error('未确认窗口');};
+  const saved=await x.ok('plan/create',{confirm:true});
+  assert.equal(saved.opened,false);
+  assert.match(saved.issue,/已保存.*未确认窗口/);
+  assert.equal(saved.directoryCount,5);
+  assert.equal(fs.existsSync(x.selected),true);
+  assert.equal((await x.call('open')).ok,false);
+  x.native.open=openEditor;
+  await x.ok('open');
+  assert.ok(x.opened);
+  assert.equal(x.writes.length,0);
+});
+test('桌面完全退出等待在途操作结束，随后拒绝新请求', async(t)=>{
+  const x=await launch(t,true);
+  const wait=latch(), wentIn=latch();
+  const orig=x.office.prepareTemplate;
+  x.office.prepareTemplate=async(...args)=>{wentIn.resolve();await wait.promise;return orig(...args);};
+  const creation=x.call('plan/create',{confirm:true});
+  await wentIn.promise;
+  const {progress}=await fetch(x.studio.url+'progress').then(r=>r.json());
+  assert.match(progress.message,/写入并核对 5 位/);
+  const exit=x.studio.closeWhenIdle();
+  assert.equal((await x.call('open')).http,410);
+  wait.resolve();
+  await creation.catch(()=>{}); // 退出时允许界面连接先行关闭，不能丢失已进入写入的文件。
+  await exit;
+  assert.equal(fs.existsSync(x.selected),true);
+  assert.deepEqual((await x.office.readPlan(x.selected)).rows,[]);
+  assert.equal(x.writes.length,0);
+  await assert.rejects(fetch(x.studio.url+'state'));
+});
 test('工作台真实路由从零项目到一键首发，不接收页面提交的任意路径和任务数据', async (t) => {
   const x = await launch(t);
   x.cancel = true;
@@ -139,6 +181,111 @@ test('工作台真实路由从零项目到一键首发，不接收页面提交�
   assert.equal(again.project.id, '31');
   assert.ok(again.selectedPlan?.available);
   assert.equal((await x.ok('file', { discover: true })).selectedPlan.kind, 'bound');
+});
+test('确认前失去迭代权限时退出真实工作台，不建项目或任务，原计划不变', async (t) => {
+  const x = await launch(t, true);
+  await x.ok('plan/create', { confirm: true });
+  x.fill([sampleRow(1, { owner: 'pm' })]);
+  await x.ok('inspect');
+  const { draft } = await x.ok('project/preview');
+  assert.equal(draft.canApply, true);
+  const before = fs.readFileSync(x.selected);
+  x.denied = ['execution'];
+  const denied = await x.call('project/commit', { confirm: true, token: draft.token });
+  assert.equal(denied.http, 403);
+  assert.ok(denied.login && !denied.partial);
+  assert.match(denied.error, /添加执行（迭代）/);
+  assert.equal((await x.ok('state')).loggedIn, false);
+  assert.equal((await x.call('open')).http, 401);
+  assert.equal(x.writes.length, 0);
+  assert.deepEqual(fs.readFileSync(x.selected), before);
+  x.denied = [];
+  const restored = (await x.login()).selectedPlan;
+  assert.equal(restored.fileName, path.basename(x.selected));
+  assert.equal(restored.needsInspection, true);
+  assert.equal((await x.ok('inspect')).selectedPlan.kind, 'new');
+  assert.equal((await x.call('project/commit', { confirm: true, token: draft.token })).http, 409);
+});
+test('单人成员：仅向当前模拟账号发布两项，重复检查零新增', async (t) => {
+  const x = await launch(t, true);
+  await x.ok('plan/create', {confirm:true});
+  x.fill([
+    sampleRow(1,{name:'模拟交互验证 A',owner:'pm',estimate:1,type:'测试'}),
+    sampleRow(2,{name:'模拟交互验证 B',owner:'pm',estimate:1,type:'测试'}),
+  ]);
+  await x.ok('inspect');
+  const {draft}=await x.ok('project/preview');
+  assert.equal(draft.canApply,true);
+  assert.deepEqual(draft.members.map(a=>a.account),['pm']);
+  assert.equal(draft.executions.length,1);
+  assert.equal(draft.counts.create,2);
+  assert.equal(x.writes.length,0);
+  const receipt=await x.ok('project/commit',{confirm:true,token:draft.token});
+  assert.deepEqual(receipt.result.rows.map(r=>r.id),['101','102']);
+  assert.ok(x.tasks.length===2&&x.tasks.every(t=>t.assignedTo==='pm'));
+  const repeat=await x.ok('preview');
+  assert.equal(repeat.preview.counts.create,0);
+  assert.equal(x.writes.filter(v=>v.fn==='task').length,2);
+});
+test('添加执行返回 403 时仅保留已核实项目，任务写入为零', async (t) => {
+  const x=await launch(t,true);
+  await x.ok('plan/create',{confirm:true});
+  x.fill([sampleRow(1,{owner:'pm'}),sampleRow(2,{owner:'pm'})]);
+  x.siteApi.createExecution=async()=>{throw Object.assign(new Error('无权添加执行'),{http:403,rejected:true})};
+  await x.ok('inspect');
+  const {draft}=await x.ok('project/preview');
+  const r=await x.call('project/commit',{token:draft.token,confirm:true});
+  assert.equal(r.http,403);
+  assert.equal(r.partial.projectId,'31');
+  assert.deepEqual(r.partial.executionIds,[]);
+  assert.equal(x.tasks.length,0);
+  assert.equal(x.projects.length,1);
+  assert.match(r.error,/权限/);
+  await x.ok('project/preview');
+  assert.equal(x.projects.length,1);
+  assert.equal(x.tasks.length,0);
+});
+test('首发预检发现添加执行权限不足时，连项目也不创建', async t=>{
+  const x=await launch(t,true);
+  await x.ok('plan/create',{confirm:true});
+  x.fill([sampleRow(1,{owner:'pm'})]);
+  x.siteApi.checkCreatePermissions=async kinds=>{
+    assert.deepEqual(kinds,['project','execution','task']);
+    return ['添加执行（迭代）'];
+  };
+  await x.ok('inspect');
+  const {draft}=await x.ok('project/preview');
+  assert.equal(draft.canApply,false);
+  assert.match(draft.issues.join(' '),/添加执行（迭代）/);
+  assert.equal(x.projects.length,0);
+  assert.equal(x.writes.length,0);
+});
+test('建项中断后文件变化保留原件并阻断续发，原件恢复后只补余下步骤', async t=>{
+  const x=await launch(t,true);
+  await x.ok('plan/create',{confirm:true});
+  x.fill([sampleRow(1,{owner:'pm'})]);
+  const original=fs.readFileSync(x.selected);
+  const create=x.siteApi.createExecution;
+  x.siteApi.createExecution=async()=>{throw Object.assign(new Error('无权添加执行'),{http:403,rejected:true})};
+  await x.ok('inspect');
+  const a=await x.ok('project/preview');
+  const blocked=await x.call('project/commit',{token:a.draft.token,confirm:true});
+  assert.equal(blocked.http,403);
+  x.fill([sampleRow(1,{owner:'pm',estimate:2})]);
+  const {draft}=await x.ok('project/preview');
+  assert.equal(draft.canApply,false);
+  const reason=draft.issues.find(i=>i.includes('首发备份位于 '));
+  assert.ok(reason);
+  const path=reason.split('首发备份位于 ')[1];
+  assert.deepEqual(fs.readFileSync(path),original);
+  assert.notDeepEqual(fs.readFileSync(x.selected),original);
+  fs.copyFileSync(path,x.selected);
+  x.siteApi.createExecution=create;
+  const retry=await x.ok('project/preview');
+  assert.ok(retry.draft.canApply);
+  await x.ok('project/commit',{token:retry.draft.token,confirm:true});
+  assert.equal(x.projects.length,1);
+  assert.equal(x.tasks.length,1);
 });
 test('新计划生成受权限和站点目录约束，异常后重试不丢当前会话', async (t) => {
   const x = await launch(t);

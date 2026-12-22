@@ -99,16 +99,7 @@ export const desktop = {
     } catch {
       throw new Error('无法打开主计划保存窗口，请检查本机桌面权限。');
     }
-    if (!stdout) return null;
-    if (
-      !path.isAbsolute(stdout) ||
-      path.extname(stdout).toLowerCase() !== '.mpp' ||
-      /^[/\\]{2}/.test(stdout) ||
-      stdout.slice(2).includes(':') ||
-      fs.existsSync(stdout)
-    )
-      throw new Error('请在本机目录选择一个尚不存在的 MPP 文件。');
-    return path.resolve(stdout);
+    return validateSavePath(stdout);
   },
   async choose(kind) {
     const handoff = kind === 'handoff';
@@ -140,16 +131,7 @@ export const desktop = {
     } catch {
       throw new Error('未能打开文件选择窗口，请检查本机 PowerShell 和桌面权限。');
     }
-    if (!stdout) return null;
-    const chosen = validLocalFile(stdout, handoff ? '.json' : '.mpp');
-    if (
-      !handoff &&
-      ['标准项目计划.mpp', '示例项目计划.mpp'].some(
-        (name) => chosen.toLowerCase() === path.resolve(appRoot, 'templates', name).toLowerCase()
-      )
-    )
-      throw new Error('请先将模板另存为本项目的主计划，保留原模板供下次使用。');
-    return chosen;
+    return validateSelection(stdout, kind);
   },
   async open(file) {
     validLocalFile(file);
@@ -166,6 +148,22 @@ export const desktop = {
     });
   },
 };
+
+export function validateSavePath(file) {
+  if (!file) return null;
+  if (typeof file !== 'string' || !path.isAbsolute(file) || path.extname(file).toLowerCase() !== '.mpp' ||
+      /^[/\\]{2}/.test(file) || file.slice(2).includes(':') || fs.existsSync(file))
+    throw new Error('请在本机目录选择一个尚不存在的 MPP 文件。');
+  return path.resolve(file);
+}
+export function validateSelection(file, kind) {
+  if (!file) return null;
+  const chosen = validLocalFile(file, kind === 'handoff' ? '.json' : '.mpp');
+  if (kind !== 'handoff' && ['标准项目计划.mpp', '示例项目计划.mpp'].some(
+    (name) => chosen.toLowerCase() === path.resolve(appRoot, 'templates', name).toLowerCase()
+  )) throw new Error('请先将模板另存为本项目的主计划，保留原模板供下次使用。');
+  return chosen;
+}
 
 // 独立应用窗口保留系统缩放、复制、下载和键盘支持，不要求注册或安装浏览器扩展。
 export async function openWindow(url) {

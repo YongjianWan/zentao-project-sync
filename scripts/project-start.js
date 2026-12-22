@@ -77,6 +77,19 @@ function journal(ctx) {
 function storeJournal(ctx, data) {
   atomic(statePath(ctx), JSON.stringify({ data, digest: hash(data) }));
 }
+function originalPlan(ctx, rec) {
+  const folder = path.join(path.dirname(statePath(ctx)), 'originals', hash([rec.run, rec.file, rec.owner]));
+  return path.join(folder, path.basename(ctx.file));
+}
+function preserveConfirmedPlan(ctx, rec) {
+  const destination = originalPlan(ctx, rec);
+  if (!fs.existsSync(destination)) {
+    const input = readBytes(ctx.file);
+    check(input.sha === rec.sha, '主计划已变化，不会继续创建。请重新核对。');
+    exclusive(destination, input.bytes);
+  }
+  check(readBytes(destination).sha === rec.sha, '首发备份未通过核验，请检查本机文件。未提交新操作。');
+}
 export function provisionState(ctx) {
   const rec = journal(ctx);
   if (!rec) return null;
@@ -93,7 +106,7 @@ function describe(rec) {
     ' 个执行编号。将从未完成步骤继续。'
   );
 }
-export async function makePlan(ctx, template, target) {
+export async function makePlan(ctx, template, target, progress = () => {}) {
   check(
     target &&
       path.isAbsolute(target) &&
@@ -111,11 +124,12 @@ export async function makePlan(ctx, template, target) {
   const users = accountList(await ctx.siteApi.listInternalUsers());
   check(users.length, '未读取到内部人员。请核对禅道账号和公司成员目录权限。');
   ctx.ensure();
+  progress({ message: '正在写入并核对 ' + users.length + ' 位人员的资源信息' });
   // 固定模板来自签入的程序资源，文件选择框不能改变模板来源。
   const file = path.join(ctx.root, 'templates', 'standard-' + digest(template) + '.mpp');
   if (!fs.existsSync(file)) exclusive(file, template);
   check(readBytes(file).sha === digest(template), '标准模板缓存不完整，请恢复程序文件。');
-  const plan = await ctx.office.prepareTemplate(file, target, { users, siteKey: siteKey(ctx.site) });
+  const plan = await ctx.office.prepareTemplate(file, target, { users, siteKey: siteKey(ctx.site) }, progress);
   ctx.ensure();
   check(
     plan?.schema31 &&
@@ -290,8 +304,17 @@ export async function previewNew(ctx, body = {}, previous) {
   if (!validName(name)) issues.push('项目名称为空或超过 255 字，请检查文件名。');
   if (!users.some((u) => u.account === ctx.owner))
     issues.push('人员目录里未核实当前项目经理账号，请核对内部人员范围。');
-  if (rec && (rec.projectId || rec.intent) && (rec.sha !== source.sha || hash(rec.options) !== hash(options)))
-    issues.push('上次发布尚未完成，请使用当时的原文件及名称和分组，避免重复创建。');
+  if (rec && (rec.projectId || rec.intent)) {
+    if (rec.sha !== source.sha) {
+      const backup = originalPlan(ctx, rec);
+      let safe = false;
+      try { safe = readBytes(backup).sha === rec.sha; } catch {}
+      issues.push('上次发布尚未完成，文件内容已变化。请先保留当前编辑，核对已建项目和迭代。' +
+        (safe ? '如需续发，请将核实后的首发备份恢复到原路径再检查。首发备份位于 ' + backup
+              : '未找到可验证的首发备份，请找回上次确认时的原件，勿重复建项。'));
+    }
+    if (hash(rec.options) !== hash(options)) issues.push('上次发布尚未完成，请使用当时的项目名称和执行分组。');
+  }
   const days = projectSummary?.workingDays;
   const project = {
     name,
@@ -336,6 +359,16 @@ export async function previewNew(ctx, body = {}, previous) {
       }
     }
   const allowedId = rec?.projectId || (recovery?.type === 'project' ? recovery.id : '');
+  if (!issues.length && ctx.siteApi.checkCreatePermissions) {
+    const required = [];
+    if (!allowedId) required.push('project');
+    if (grouping.list.some(g => !rec?.executions?.[g.key] &&
+      !(recovery?.type === 'execution' && recovery.key === g.key && recovery.id))) required.push('execution');
+    required.push('task');
+    const denied = await ctx.siteApi.checkCreatePermissions(required);
+    if (denied.length)
+      issues.push('当前账号缺少「' + denied.join('」「') + '」权限。请联系禅道管理员，或由有权限的账号核对后发布。本次未写入。');
+  }
   const existing = projects.find((p) => String(p.id) === allowedId);
   const duplicate = projects.find((p) => sameName(p.name, name) && String(p.id) !== allowedId);
   if (duplicate && !draft.recovery)
@@ -538,6 +571,8 @@ export async function commitNew(ctx, p, token, tick = () => {}) {
     const fresh = await previewNew(ctx, { ...p.options, recovery: p.recovery?.code }, p);
     check(fresh.draft.canApply && fresh.proof === p.proof, '文件、人员、权限或建项进度已变化，请重新核对。');
     const run = fresh.rec?.projectId || fresh.rec?.intent ? fresh.rec : newRecord(ctx, fresh);
+    preserveConfirmedPlan(ctx, run);
+    await guard();
     const { project, members } = fresh.draft,
       { list } = fresh.grouping;
     const names = members.map((m) => m.account),
@@ -759,7 +794,11 @@ export async function commitNew(ctx, p, token, tick = () => {}) {
         step +
         '未完成。' +
         (run.projectId ? '保留项目 #' + run.projectId + '，重新核对时继续。' : '') +
-        (error.http === 403 ? '当前账号缺少此步骤的权限。' : '') +
+        (error.http === 403
+          ? step.startsWith('建立执行') ? '当前账号没有「添加执行（迭代）」权限。请联系禅道管理员，勿重复建项目。'
+          : step === '建立禅道项目' ? '当前账号没有「创建项目」权限。请联系禅道管理员。'
+          : '当前账号缺少此步骤的权限。'
+          : '') +
         (error.message || '请检查网络后重新核对。');
       throw Object.assign(new Error(explanation), { http: error.http || 409, partial: progress });
     }

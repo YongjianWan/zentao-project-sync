@@ -71,6 +71,22 @@ async function writing(fn) {
   }
 }
 
+export async function checkCreatePermissions(kinds) {
+  const owner = authInfo(), missing = [];
+  const labels = { project:'创建项目', execution:'添加执行（迭代）', task:'创建任务' };
+  for (const kind of new Set(kinds)) {
+    unchanged(owner);
+    try {
+      await api.checkCreate(kind);
+    } catch (e) {
+      if (e.http !== 403) throw e;
+      missing.push(labels[kind]);
+    }
+  }
+  unchanged(owner);
+  return missing;
+}
+
 export async function listInternalUsers() {
   const users = [];
   for (const row of await api.directory()) {
@@ -135,7 +151,10 @@ function parameters(kind, input, owner) {
   check(account(PM) === owner.account, '项目经理必须与当前确认的登录账号一致。', 403);
   check(Array.isArray(products), '请选择有效的产品列表。', 400);
   const productIDs = [...new Set(products.map((p) => Number(positiveID(p, '产品 ID'))))];
-  const body = { name, begin, end, PM, products: productIDs, acl: 'private' };
+  // 一些站点把富文本描述设为必填。仅从核对过的名称和时间生成，不推测财务分类。
+  const title = name.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  const desc = '由合序根据 Project 主计划创建' + label(kind) + '「' + title + '」。计划日期为 ' + begin + ' 至 ' + end + '。';
+  const body = { name, begin, end, PM, products: productIDs, acl: 'private', desc };
   // days 源自实际工作日历，不按自然日或周末猜测。
   if (days !== undefined) {
     check(
@@ -417,7 +436,12 @@ async function memberForm(owner, kind, id, expected, project) {
     check(defaults && record(data.roles), '无法取得站点默认的成员设置，请先核对团队。');
     const options = values(data.userItems, '可选团队成员');
     for (const name of names) {
-      const found = options.filter((o) => o?.value === name);
+      // The team picker may serialize a numeric account as a number. Never
+      // coerce the directory string: leading zeroes distinguish real accounts.
+      const found = options.filter((option) => {
+        const value = option?.value;
+        return value === name || (Number.isSafeInteger(value) && value >= 0 && String(value) === name);
+      });
       check(
         found.length === 1 && off(found[0].disabled),
         '有成员在本团队不可选，未提交。请核对账号和权限。',

@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import http from 'node:http';
 import { once } from 'node:events';
+import { managerProfile } from './mock-site.js';
 export async function localZen() {
   const tasks = [],
     calls = [],
@@ -94,8 +95,12 @@ export async function localZen() {
       return send({ token });
     }
     if (!tokens.has(req.headers.token) || site.offline) return send({}, 401);
-    if (api === '/zentao/api.php/v1/user')
-      return send({ profile: { account: tokens.get(req.headers.token) } });
+    if (api === '/zentao/api.php/v1/user') {
+      const account = tokens.get(req.headers.token);
+      return send(url.searchParams.get('fields') === 'rights'
+        ? managerProfile(account, site.denied)
+        : { profile: { account } });
+    }
     if (site.deny) return send({}, 403);
     calls.push({ method: req.method, api });
     if (site.fault === 'delay') await new Promise((r) => setTimeout(r, 350));

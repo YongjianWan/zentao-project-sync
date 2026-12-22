@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 
 const SIG = Buffer.from('d0cf11e0a1b11ae1', 'hex');
-const scriptHash = 'f801e1d2e268b8ca521c007d3dc60563487789c652ea458bc3d387d7e452c6f3';
+const scriptHash = '4fb13a512927343d70038acc33825ac31c3cd76092a50bb1a10ce15c411e9f79';
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 const textKeys = new Set([
   'name',
@@ -329,7 +329,28 @@ function bridgeSource() {
   guard(hash(source) === scriptHash, 'Project 连接组件版本不一致，请重新解压同一版本的完整程序包。');
   return source;
 }
-function callOffice(payload) {
+// The bridge's regular stdout is a single JSON result. The optional progress
+// stream only accepts the fixed, numeric protocol, never an Office error or a name.
+export function templateProgress(total, notify) {
+  let rest = '', stage = -1, count = -1;
+  const phases = ['write', 'save', 'read', 'check'];
+  return (chunk) => {
+    const lines = (rest + String(chunk)).split(/\r?\n/);
+    rest = lines.pop().slice(-96);
+    for (const line of lines) {
+      const match = /^HEXU_PROGRESS (write|save|read|check) (\d{1,8})$/.exec(line);
+      if (!match) continue;
+      const index = phases.indexOf(match[1]), done = Number(match[2]);
+      if (index < stage || done > total || (index === stage && done <= count)) continue;
+      stage = index;
+      count = done;
+      if (index === 1) notify({ message: '正在保存并重新打开计划副本' });
+      else if (index === 3) notify({ message: '正在核对主计划和资源表' });
+      else notify({ done, total, message: (index === 0 ? '正在写入人员' : '正在回读人员') + '　' + done + ' / ' + total });
+    }
+  };
+}
+function callOffice(payload, progress) {
   guard(process.platform === 'win32', '直接读取 MPP 需要 Windows 和桌面版 Microsoft Project。');
   const binary = path.join(
     process.env.SystemRoot || 'C:\\Windows',
@@ -400,6 +421,9 @@ function callOffice(payload) {
         });
       }
     );
+    if (payload.reportProgress && progress) {
+      child.stderr.on('data', templateProgress(payload.directory.users.length, progress));
+    }
     child.stdin.on('error', () => {}); // 启动失败时 stdin 会先于退出事件关闭，由回调统一报错。
     child.stdin.end(data, 'utf8');
   });
@@ -565,7 +589,7 @@ function verifyResult(before, after, edits, resources, priorResources) {
 }
 let lastRead;
 let busy = false;
-async function operate(file, target, edits, trial = false) {
+async function operate(file, target, edits, trial = false, progress) {
   guard(!busy, 'Project 正在处理另一份计划，请稍后重试。');
   busy = true;
   let dir;
@@ -587,7 +611,7 @@ async function operate(file, target, edits, trial = false) {
       write,
       includePrior: write && !before,
       ...edits,
-    });
+    }, progress);
     guard(hash(input(file)) === digest, '处理期间主计划文件发生变化，请重新检查。');
     let finalDigest = digest;
     if (target || trial) {
@@ -682,7 +706,7 @@ export async function writePlan(source, target, { updates = [], additions = [], 
   return operate(file, out, edits);
 }
 
-export async function prepareTemplate(source, target, directory) {
+export async function prepareTemplate(source, target, directory, progress) {
   const file = canonical(source),
     out = canonical(target);
   guard(file.toLowerCase() !== out.toLowerCase() && !fs.existsSync(out), '目标 MPP 已存在，不能覆盖原件。');
@@ -691,5 +715,6 @@ export async function prepareTemplate(source, target, directory) {
     additions: [],
     directory: verifyDirectory(directory),
     prepare: true,
-  });
+    reportProgress: Boolean(progress),
+  }, false, progress);
 }

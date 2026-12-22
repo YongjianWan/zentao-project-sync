@@ -170,10 +170,13 @@ function refusal(json, http) {
       'code',
       'model',
       'teamMembers',
+      'desc',
+      'workflowGroup',
     ].includes(k)
   );
   if (typeof json.message === 'string' && /产品|\bproducts?\b/i.test(json.message)) fields.push('产品');
-  const hint = fields.length ? '请检查 ' + fields.join('、') : '请核对必填字段、任务状态及迭代日期范围';
+  const labels = {desc: '描述', PM: '负责人', workflowGroup: '项目流程', name: '名称', code:'代号', products: '关联产品', begin:'开始日期', end:'结束日期'};
+  const hint = fields.length ? '请检查 ' + fields.map(k=>labels[k] || k).join('、') : '请核对必填字段、任务状态及迭代日期范围';
   return `禅道拒绝了请求（HTTP ${http}），${hint}`;
 }
 
@@ -226,13 +229,18 @@ async function request(method, route, body) {
   }
   const failed =
     !res.ok ||
-    ['fail', 'failure', 'failed', 'error'].includes(json.status) ||
+    [json.status, json.result].some(s => typeof s === 'string' && ['fail', 'failure', 'failed', 'error'].includes(s.toLowerCase())) ||
     json.success === false ||
     json.ok === false ||
     !!json.error;
   if (failed) {
     const reason = refusal(json, http);
-    if (!writing) throw responseError(reason, http);
+    if (!writing) {
+      const error = responseError(reason, http);
+      if (http === 200 && /^\/(executions|tasks)\/create$/.test(route) &&
+          /^(Execution|Task) does not exist\.?$/i.test(json.message)) error.needsInstance = true;
+      throw error;
+    }
     const values = [json.id, json.data?.id, json.task?.id, json.project?.id, json.execution?.id];
     if (method === 'POST' && values.some((v) => v != null)) {
       const id = returnedID(values);
@@ -577,6 +585,18 @@ export async function userAccounts() {
 // 站点模块只开放固定路由。沿用同一登录态、分页完整性、禁止重定向和写入不重试的约定。
 // 22.2 在 GET 动作路由中需要显式指明对象参数，否则会回到当前默认的项目或执行。
 export const provisionApi = Object.freeze({
+  async checkCreate(kind) {
+    const paths = { project: '/projects/create?model=scrum', execution:'/executions/create', task:'/tasks/create' };
+    if (!Object.hasOwn(paths, kind)) throw new Error('不支持的权限检查对象。');
+    // In ZenTao 22.2 GET may require an object, even when POST is permitted.
+    // A successful probe is not a grant and never replaces server side checks.
+    try {
+      await request('GET', paths[kind]);
+    } catch (error) {
+      if (error.needsInstance || [400, 404, 405].includes(error.http)) return;
+      throw error;
+    }
+  },
   directory: () => list('/users?browseType=inside&orderBy=id_asc', 'users', 200, '公司人员'),
   programs: () => list('/programs?status=all&orderBy=id_asc', 'programs', 100, '项目集'),
   products: () => list('/products?browseType=all&orderBy=id_asc', 'products', 100, '产品'),
@@ -701,7 +721,13 @@ async function postObject(kind, label, args) {
   const { ok, http, body } = result;
   if (!ok) throw Object.assign(responseError(body.error, http >= 400 ? http : 400), { rejected: true });
   const id = returnedID([body.id, body[kind]?.id, body.data?.id]);
-  if (!id) throw responseError('未收到唯一有效的新' + label + ' ID', http, true);
+  if (!id) {
+    const info = typeof body.message === 'object' && body.message ? body.message : body;
+    const safeFields = { desc:'描述', name:'名称', code:'代号', PM:'负责人', products:'关联产品', workflowGroup:'项目流程' };
+    const clues = Object.keys(info).filter(k=>Object.hasOwn(safeFields,k)).map(k=>safeFields[k]);
+    const extra = clues.length ? '，请核实' + clues.join('、') : '';
+    throw responseError('未收到唯一有效的新' + label + ' ID' + extra, http, true);
+  }
   return { id };
 }
 

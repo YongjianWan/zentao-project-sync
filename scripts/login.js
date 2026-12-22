@@ -43,7 +43,8 @@ async function loginRequest(url, options, optional = false, lifetime) {
   }
   if (optional && [404, 405].includes(response.status)) return null;
   if (response.status >= 300 && response.status < 400) throw failure(17);
-  if ([400, 401, 403].includes(response.status)) throw failure(16);
+  if ([400, 401, 403].includes(response.status))
+    throw Object.assign(failure(16), { remoteStatus: response.status });
   if (response.status === 429 || response.status >= 500) throw failure(20);
   if (!response.ok) throw failure(18);
   let json;
@@ -56,7 +57,8 @@ async function loginRequest(url, options, optional = false, lifetime) {
   return json;
 }
 
-export async function authenticate(serverInput, account, password, lifetime) {
+// 返回的只是候选会话。调用方核对身份及所需权限后才能使用或记住它。
+export async function requestLoginToken(serverInput, account, password, lifetime) {
   let server;
   try {
     server = normalizeServer(serverInput);
@@ -82,9 +84,68 @@ export async function authenticate(serverInput, account, password, lifetime) {
     lifetime
   );
   if (typeof token !== 'string' || !/^[\x21-\x7e]+$/.test(token)) throw failure(18);
+  return { server, account, token };
+}
+
+export async function authenticate(serverInput, account, password, lifetime) {
+  const { server, token } = await requestLoginToken(serverInput, account, password, lifetime);
   const user = await loginRequest(`${server}/api.php/v1/user`, { headers: { Token: token } }, true, lifetime);
   if (user && (user.profile?.account ?? user.user?.account ?? user.account) !== account) throw failure(18);
   return { server, account, token, savedAt: new Date().toISOString(), verified: user !== null };
+}
+
+const managerActions = [
+  ['project', '创建项目'],
+  ['execution', '添加执行（迭代）'],
+  ['task', '创建任务'],
+];
+
+function accessError(message, http = 503) {
+  return Object.assign(new Error(message), { http, loginRequired: true });
+}
+
+// 只读当前账号的权限。不能按角色名称、管理组标志、项目归属或创建表单的 HTTP 200 判断。
+export async function requireManagerAccess(candidate, lifetime) {
+  const { account, token, server } = candidate || {};
+  let current;
+  try {
+    if (typeof account !== 'string' || !account.trim() || typeof token !== 'string' ||
+        !/^[\x21-\x7e]+$/.test(token) || normalizeServer(server) !== server) throw failure(18);
+    current = await loginRequest(
+      server + '/api.php/v1/user?fields=rights',
+      { method: 'GET', headers: { Token: token }, cache: 'no-store' },
+      false,
+      lifetime
+    );
+  } catch (e) {
+    if (e.remoteStatus === 401) throw accessError('登录已失效，请重新登录。', 401);
+    if (e.remoteStatus === 403) throw accessError('禅道不允许读取当前账号权限，请联系禅道管理员。', 403);
+    if ([14, 15, 17, 20].includes(e.loginCode)) throw accessError('暂时无法核验禅道权限。' + e.message);
+    throw accessError('未能读取禅道权限，请核对站点地址及权限接口后重新登录。');
+  }
+  if (current.profile?.account !== account)
+    throw accessError('禅道返回的身份与登录账号不一致，请重新登录。', 403);
+  const table = current.rights?.rights;
+  const record = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  const invalid = () => accessError('禅道未返回有效的权限清单，请联系管理员核对权限接口。');
+  if (current.success === false || current.ok === false ||
+      [current.status, current.result].some(v => v != null && v !== 'success')) throw invalid();
+  // profile.admin 代表站点超级管理员。rights.admin 也可能仅代表管理组成员。
+  if (current.profile.admin === true) return;
+  if (!record(table) && !(Array.isArray(table) && table.length === 0)) throw invalid();
+  const missing = [];
+  for (const [key, label] of managerActions) {
+    const actions = table[key];
+    if (actions !== undefined && !record(actions) && !(Array.isArray(actions) && !actions.length))
+      throw invalid();
+    const value = actions?.create;
+    if ([true, 1, '1'].includes(value)) continue;
+    if (![false, 0, '0', undefined, null].includes(value)) throw invalid();
+    missing.push(label);
+  }
+  if (missing.length)
+    throw accessError('此账号缺少「' + missing.join('」「') +
+      '」权限，无法登录合序。请换用有权限的项目经理账号或联系禅道管理员。', 403);
 }
 
 export function saveAuth(auth) {

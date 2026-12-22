@@ -119,6 +119,21 @@ test('项目集按顶层分页，滤掉下级项目。产品剔除影子产品�
   assert.equal(calls.length, 4);
 });
 
+test('创建权限预检只读，区分角色明确拒绝和没有指定对象', async t=>{
+  const {writes,calls}=mock(t, ({path})=>{
+    if(path==='/executions/create')return json({status:'fail',message:'Execution does not exist.'});
+    if(path==='/tasks/create')return json({status:'error',message:'Not allowed'},403);
+    return ok({});
+  });
+  assert.deepEqual(await site.checkCreatePermissions(['project','execution','task']),['创建任务']);
+  assert.equal(writes().length,0);
+  assert.equal(calls.length,3);
+});
+test('预检会话过期不能误作对象未创建', async t=>{
+  const {writes}=mock(t,()=>json({status:'error'},401));
+  await assert.rejects(site.checkCreatePermissions(['project']),(e)=>e.http===401);
+  assert.equal(writes().length,0);
+});
 const project = { name: '新项目', model: 'scrum', begin: '2026-12-19', end: '2026-12-20', PM: 'pm' };
 const stored = { ...project, id: 50, parent: 0, acl: 'private', status: 'wait', multiple: 1, hasProduct: 0 };
 test('不传工作日时不擅自设置。无产品时显式传空列表，关联项目集与产品时逐项核实', async (t) => {
@@ -141,6 +156,7 @@ test('不传工作日时不擅自设置。无产品时显式传空列表，关�
   assert.deepEqual(await site.createProject(project), { id: '50' });
   assert.deepEqual(writes()[0].body, {
     ...project,
+    desc: '由合序根据 Project 主计划创建项目「新项目」。计划日期为 2026-12-19 至 2026-12-20。',
     acl: 'private',
     multiple: 'on',
     products: [],
@@ -149,6 +165,7 @@ test('不传工作日时不擅自设置。无产品时显式传空列表，关�
   await site.createProject({ ...project, products: ['5'], parent: '1', days: 0 });
   assert.deepEqual(writes()[1].body, {
     ...project,
+    desc: '由合序根据 Project 主计划创建项目「新项目」。计划日期为 2026-12-19 至 2026-12-20。',
     acl: 'private',
     multiple: 'on',
     products: [5],
@@ -287,6 +304,7 @@ test('执行只加入项目内选定的内部成员，不接受超期、错项�
   assert.deepEqual(await site.createExecution(args), { id: '51' });
   assert.deepEqual(writes()[0].body, {
     ...args,
+    desc: '由合序根据 Project 主计划创建执行「执行一」。计划日期为 2026-12-19 至 2026-12-20。',
     project: 50,
     teamMembers: ['pm', 'xu'],
     lifetime: 'short',
@@ -432,13 +450,13 @@ test('恢复核对复用原参数校验，拒绝越权和无效选项，读回�
   assert.equal(writes().length, 0);
 });
 
-function teamMock(t, kind, mode) {
+function teamMock(t, kind, mode, picker = {}) {
   let rows = [member('pm', kind)];
   let formReads = 0;
   return mock(t, ({ path, params, method, body }) => {
-    if (path === '/users') return ok({ users: [user('pm'), user('xu'), user('off', { deleted: 1 })] });
+    if (path === '/users') return ok({ users: [user('pm'), user('xu'), user('off', { deleted: 1 }), ...(picker.account ? [user(picker.account)] : [])] });
     if (kind === 'execution' && path === '/projects/50/team')
-      return team('project', mode === 'missing-old' ? [member('xu')] : [member('pm'), member('xu')]);
+      return team('project', mode === 'missing-old' ? [member('xu')] : [member('pm'), member(picker.account || 'xu')]);
     const id = kind === 'project' ? 50 : 51;
     if (method === 'POST') {
       if (mode === 'denied') return json({ error: auth.token }, 403);
@@ -484,10 +502,26 @@ function teamMock(t, kind, mode) {
       currentMembers: kind === 'project' ? formRows : undefined,
       teamMembers: mode === 'no-defaults' ? formRows : [...formRows, empty],
       roles: { xu: '测试' },
-      userItems: [{ value: 'xu', disabled: mode === 'disabled' }],
+      userItems: (picker.values || ['xu']).map(value => ({ value, disabled: mode === 'disabled' })),
     });
   });
 }
+test('团队选择框的数字账号只匹配唯一的十进制原文，提交保留文本身份', async t => {
+  for (const kind of ['project', 'execution']) await t.test(kind, async t => {
+    const {writes} = teamMock(t,kind,'',{account:'7193',values:[7193]});
+    const result = kind === 'project' ? await site.ensureProjectMembers(50,['7193']) : await site.ensureExecutionMembers(51,['7193']);
+    assert.deepEqual(result.added,['7193']);
+    assert.deepEqual(writes()[0].body.account,['pm','7193']);
+  });
+  for (const [label,account,values,mode] of [
+    ['前导零','07193',[7193]],['歧义','7193',[7193,'7193']],['禁用','7193',[7193],'disabled'],
+    ['非安全整数','9007199254740992',[9007199254740992]],['非整数','1.2',[1.2]],
+  ]) await t.test(label,async t=>{
+    const {writes}=teamMock(t,'project',mode,{account,values});
+    await assert.rejects(site.ensureProjectMembers(50,[account]),/不可选/);
+    assert.equal(writes().length,0);
+  });
+});
 for (const kind of ['project', 'execution']) {
   test(kind + ' 增补团队全量保存，保留原有受限设置、工时和角色；已存在人员零写入', async (t) => {
     const { writes } = teamMock(t, kind);

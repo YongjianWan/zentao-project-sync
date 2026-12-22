@@ -164,6 +164,19 @@ async function login() {
   await $('#signin button[type=submit]').click();
   await visible('#login-error:not(:empty)');
   await capture('02-failure', '#signin');
+  site.denied = ['execution'];
+  await $('[name=password]').fill(site.password);
+  await tap('reveal');
+  await $('[name=password]').press('Enter');
+  await page.locator('#login-error').filter({hasText: '添加执行（迭代）'}).waitFor();
+  assert.equal(await $('[name=server]').inputValue(), site.server);
+  assert.equal(await $('[name=account]').inputValue(), 'lin');
+  assert.equal(await $('[name=password]').inputValue(), '');
+  assert.equal(await $('[name=password]').getAttribute('type'), 'password');
+  assert.equal(await $('#signin button[type=submit]').isEnabled(), true);
+  assert.equal(await page.locator('#project-list').count(), 0);
+  await capture('02a-missing-execution', '#signin');
+  site.denied = [];
   await $('[name=password]').fill(site.password);
   await $('[name=password]').press('Enter');
   await capture('03-projects', '#project-list');
@@ -308,7 +321,7 @@ async function testOffice() {
   }
   await visible('.empty');
   assert.ok((await page.locator('body').innerText()).includes('最新状态'));
-  await nav('home');
+  await tap('nav-back');
   await visible('.dashboard');
   await nav('transfer');
   await save(() => tap('export'), path.join(home, 'handoff.json'));
@@ -319,7 +332,9 @@ async function testOffice() {
   await nav('receipt');
   await ready('.receipt');
   assert.equal(await page.locator('.lines [data-act=row]').count(), 16);
-  await nav('home');
+  await nav('nav-start');
+  await visible('.plan-start');
+  await tap('home');
   await visible('.dashboard');
   site.offline = true;
   await tap('check');

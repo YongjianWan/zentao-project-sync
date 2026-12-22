@@ -33,6 +33,14 @@ function Trace-OfficeStep([string]$Point) {
     if ($env:HS_OFFICE_DEV -eq '1') { [Console]::Error.WriteLine('Project ' + $Point) }
 }
 
+# Only fixed phases and counts cross the progress channel. Never emit names or paths.
+function Report-TemplateProgress([string]$Step, [int]$Count) {
+    if (!$script:reportTemplate) { return }
+    if ($Count -eq 0 -or $Count -eq $script:directoryCount -or ($Count % 25) -eq 0) {
+        [Console]::Error.WriteLine(('HEXU_PROGRESS {0} {1}' -f $Step,$Count))
+    }
+}
+
 # 某些 Project 16 构建在关闭全部文件、销毁最后一个主窗口后仍阻塞在 Quit。
 # 仅跟踪本次 COM 新建的隐藏自动化进程。在业务文件已关闭后才登记一次性窗口标识。
 # 未能证明归属、存在窗口或副本仍被占用时，保持普通退出流程，绝不按程序名结束应用。
@@ -185,6 +193,7 @@ function Read-OfficeResources {
         }
         $byResource[$uid] = $record
         $all.Add($record)
+        if ($script:reportTemplate) { Report-TemplateProgress 'read' $all.Count }
     }
     return $all.ToArray()
 }
@@ -200,6 +209,8 @@ function Sync-OfficeDirectory($Directory, $Resources) {
         $usedNames[$r.name] = $r.account
     }
     $table = $app.ActiveProject.Resources
+    $written = 0
+    Report-TemplateProgress 'write' 0
     foreach ($person in $Directory.users) {
         $account = [string]$person.account
         $identity = 'HS31|' + $Directory.siteKey + '|' + $account
@@ -226,6 +237,10 @@ function Sync-OfficeDirectory($Directory, $Resources) {
             Stop-OfficePlan ('目录账号「' + $account + '」未能在资源表中准确保存。')
         }
         $usedNames[$name] = $account
+        if ($script:reportTemplate) {
+            $written++
+            Report-TemplateProgress 'write' $written
+        }
     }
 }
 
@@ -658,6 +673,10 @@ function Update-PrivateCopy($Request) {
     if ($Request.prepare -and (!$schema31 -or $initial.rows.Count -or $initial.resources.Count)) {
         Stop-OfficePlan '请使用空白的 3.1 标准模板编制新主计划，不能复制原有任务或人员身份。'
     }
+    if ($Request.prepare -and $Request.reportProgress) {
+        $script:reportTemplate=$true
+        $script:directoryCount=$Request.directory.users.Count
+    }
     if ($Request.directory) { Sync-OfficeDirectory $Request.directory $initial.resources }
     $tasks = $app.ActiveProject.Tasks
     $uidMap = @{}
@@ -777,6 +796,7 @@ function Update-PrivateCopy($Request) {
         }
     }
     $script:phase = '保存并重新打开计划副本'
+    Report-TemplateProgress 'save' 0
     if (!$app.FileSave()) { Stop-OfficePlan '副本保存失败。请检查磁盘空间和读写权限。' }
     [void]$app.FileCloseEx(0,$true)
     Open-PrivateCopy $true
@@ -791,7 +811,9 @@ function Update-PrivateCopy($Request) {
             if ($old[$i] -cne $now[$i]) { Stop-OfficePlan ('第 ' + $t.ID + ' 行的前置关系、日历或比较基准发生额外变化。主计划已保留。') }
         }
     }
+    Report-TemplateProgress 'read' 0
     $final = Read-PlanRows
+    Report-TemplateProgress 'check' 0
     foreach ($row in $final.rows) {
         $uid=[int]$row.uid
         $check=$scheduleChecks[$uid]

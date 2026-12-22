@@ -1,6 +1,6 @@
 {
   "name": "zentao-project-sync",
-  "version": "3.1.0",
+  "version": "3.1.6",
   "private": true,
   "description": "合序 · Microsoft Project 主计划与禅道双向同步助手",
   "type": "module",
@@ -8,6 +8,7 @@
     "start": "node scripts/cli.js",
     "demo": "node scripts/cli.js --demo",
     "build": "node dev/build.js",
+    "build:windows": "node dev/build-windows.js",
     "test": "node dev/test.js",
     "test:browser": "node dev/browser-studio.js",
     "test:browser31": "node dev/browser31-check.js",
