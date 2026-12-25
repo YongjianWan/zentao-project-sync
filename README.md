@@ -1,4 +1,4 @@
-# 合序 3.1.6 Windows 测试版 · Project 与禅道项目同步助手
+# 合序 3.1.7 Windows 测试版 · Project 与禅道项目同步助手
 
 **新项目在 Project 中开始。** 经理登录后保存一份带本单位人员目录的 MPP，填好计划，在合序核对一次。确认后按计划创建禅道项目、执行、团队和任务。成员在禅道报工，经理从同一份 MPP 看实际进展和排期偏差。
 
@@ -6,7 +6,9 @@
 
 ## 版本与下载
 
-本分支提供合序 3.1.6 的 Windows 客户端源码、[办理步骤](references/办理步骤.md)和[构建说明](windows/README.md)。安装版使用当前用户的 MSI。仓库 [downloads](downloads/) 保留 2.1 系列 XML 旧包，3.x 的 MPP 流程请使用对应版本的安装包。可在 [Releases](https://github.com/YongjianWan/zentao-project-sync/releases) 核对发布版本。
+3.1.7 保留原有操作。中途改派时在原核对页查看已报工和剩余安排，复杂分配和外部交付受到保护。已核实的中断任务在确认前标为「待补回」。恢复主计划前会保留现有内容，恢复后显示备份位置。项目归属不明时不会自动发布。具体范围见[版本记录](CHANGELOG.md)。
+
+本分支提供合序 3.1.7 的 Windows 客户端源码、[办理步骤](references/办理步骤.md)和[构建说明](windows/README.md)。安装版使用当前用户的 MSI。仓库 [downloads](downloads/) 保留 2.1 系列 XML 旧包，3.x 的 MPP 流程请使用对应版本的安装包。可在 [Releases](https://github.com/YongjianWan/zentao-project-sync/releases) 核对发布版本。
 
 源码运行需要 Node.js 18 或更高版本。执行 `node scripts/cli.js --demo` 可在浏览器中体验离线演示。桌面窗口、托盘及原生文件框需使用 Windows 客户端。
 

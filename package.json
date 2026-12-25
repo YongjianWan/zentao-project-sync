@@ -1,6 +1,6 @@
 {
   "name": "zentao-project-sync",
-  "version": "3.1.6",
+  "version": "3.1.7",
   "private": true,
   "description": "合序 · Microsoft Project 主计划与禅道双向同步助手",
   "type": "module",

@@ -75,6 +75,7 @@ function nodeFiles() {
       'dev/desktop-bridge-check.js',
       ...sources('windows', /\.(?:cs|config|manifest|wxs|md|txt|ps1)$/),
       'dev/test.js',
+      ...sources('dev', /^benchmark[a-z0-9-]*31[.]js$/),
       'dev/browser-studio.js',
       'dev/browser-load.js',
       'dev/studio-fixture.js',
@@ -120,7 +121,7 @@ function buildExe() {
       '--no-compile-autoload-bunfig',
       ...(engine ? [] : ['--windows-hide-console']),
       '--windows-title=Hexu Project Sync',
-      '--windows-version=3.1.6.0',
+      '--windows-version=3.1.7.0',
       '--windows-icon=' + ico,
     ];
     if (fs.existsSync(bin)) {
@@ -136,7 +137,7 @@ function buildExe() {
         ';\nglobalThis.hexuResources=' +
         JSON.stringify(resources) +
         (engine
-          ? ";\nif(process.argv.includes('--version'))console.log('3.1.6');else serveDesktop().then(()=>process.exit(0),()=>process.exit(1));"
+          ? ";\nif(process.argv.includes('--version'))console.log('3.1.7');else serveDesktop().then(()=>process.exit(0),()=>process.exit(1));"
           : ';\nlaunch().catch(e=>{console.error(e.message);process.exitCode=1});')
     );
     execFileSync(bin, [...flags, '--outfile=' + out, app], {
@@ -220,6 +221,6 @@ function buildZip(name, entries) {
 fs.mkdirSync(dist, { recursive: true });
 if (!process.argv.includes('--node-only') && !process.argv.includes('--package-only')) buildExe();
 if (!process.argv.includes('--exe-only') && !engine) {
-  buildZip('合序-3.1.6-源码与测试.zip', nodeFiles());
-  if (!process.argv.includes('--node-only')) buildZip('合序-3.1.6-传统网页启动版.zip', [exe, ...shared]);
+  buildZip('合序-3.1.7-源码与测试.zip', nodeFiles());
+  if (!process.argv.includes('--node-only')) buildZip('合序-3.1.7-传统网页启动版.zip', [exe, ...shared]);
 }

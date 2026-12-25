@@ -308,7 +308,7 @@ function login() {
     <div class="or"><span>或</span></div>
     ${btn('demo', '体验离线演示', 'CirclePlay', 'outline large')}
     <div class="disclaimer">${ico('ShieldCheck', 15)}演示使用模拟数据，无需连接公司网络</div></div>
-    <footer>${link('template', '下载标准模板', 'Download')}<span>合序 3.1.6</span></footer>
+    <footer>${link('template', '下载标准模板', 'Download')}<span>合序 3.1.7</span></footer>
   </div></div>`;
 }
 
@@ -1062,6 +1062,62 @@ const amount = (r) => `${qty(r.actual)} / ${qty(r.remaining)} 小时`;
 const pct = (n) => (Number.isFinite(n) ? qty(n) + '%' : '—');
 const personLabel = (value) =>
   !value ? '未提供' : ownerName(value) === value ? value : ownerName(value) + ' · ' + value;
+
+// 工时来自服务端核实的日志，计划负责人、当前处理人和完成人都不能替代报工人。
+function effortName(people, account) {
+  const person = people?.find((p) => p.account === account);
+  return person?.realname ? staffName(person) : personLabel(account);
+}
+function effortEntry(review, row, showTask = false, owner) {
+  const people = review.people || [];
+  const stateLabel =
+    review.state === 'ready' ? '已核实' : review.state === 'protected' ? '保留原生工时' : '待核对';
+  const title = row?.vendor ? '内部跟进工时' : '个人工时';
+  const heading = showTask ? `#${esc(review.id)}　${esc(review.name)}` : title;
+  const reason = review.reason || (people.length
+    ? '已报工按禅道日志归属，剩余按本次安排显示。'
+    : '未取得完整的个人报工明细，请核实禅道日志。');
+  return `<section class="effort-entry">
+    <div class="effort-head"><strong>${heading}</strong>
+      <span class="pill ${review.state === 'ready' ? 'teal' : 'amber'}">${stateLabel}</span>
+      ${owner ? `<span>计划负责人　${esc(effortName(people, owner))}</span>` : ''}
+    </div>
+    ${people.length ? `<table aria-label="${title}，单位为小时">
+      <thead><tr><th scope="col">${row?.vendor ? '内部跟进人' : '参与人'}</th>
+        <th scope="col">已报工 (h)</th><th scope="col">剩余 (h)</th></tr></thead>
+      <tbody>${people.map((p) => `<tr><th scope="row">${esc(p.realname ? staffName(p) : personLabel(p.account))}</th>
+        <td>${qty(p.actual)}</td><td>${qty(p.remaining)}</td></tr>`).join('')}</tbody>
+    </table>` : ''}
+    <p>${esc(reason)}</p>
+  </section>`;
+}
+function effortFor(item) {
+  return preview.effortReviews?.find((e) =>
+    item.id && e.id ? item.id === e.id : item.uid != null && item.uid === e.uid
+  );
+}
+function effortDetail(item) {
+  const review = effortFor(item);
+  return review ? effortEntry(review, preview.rows.find((r) => r.uid === review.uid)) : '';
+}
+function effortSummary() {
+  const list = preview.effortReviews;
+  if (!list?.length) return '';
+  const rows = new Map(preview.rows.map((r) => [r.uid, r]));
+  const adopted = new Map(preview.items
+    .filter((i) => i.kind === 'pull' && i.field === 'owner')
+    .map((i) => [i.uid, i.zentao]));
+  const protectedCount = list.filter((e) => e.state === 'protected').length;
+  return `<details class="effort-list" ${list.length === 1 ? 'open' : ''}>
+    <summary>${ico('ClockArrowUp')}<strong>工时归属 ${list.length} 项</strong>
+      ${protectedCount ? `<span>${protectedCount} 项保留原生工时</span>` : ''}
+    </summary>
+    <div class="effort-rows">${list.map((e) => {
+      const row = rows.get(e.uid);
+      return effortEntry(e, row, true, adopted.get(e.uid) || rowIdentity(row));
+    }).join('')}</div>
+  </details>`;
+}
 function progressInfo(r) {
   if (!Number.isFinite(r?.workPercent)) return '';
   return `<section class="progress-info">
@@ -1132,12 +1188,20 @@ function delayComparison(item) {
   const plan = days > 0 ? '晚 ' + days + ' 天' : days < 0 ? '早 ' + Math.abs(days) + ' 天' : '同日';
   return comparison + '。对照禅道截止，' + plan;
 }
-const riskFor = (row) =>
-  currentDelays.find(
-    (d) =>
-      (d.uid != null && String(d.uid) === String(row.uid)) ||
-      (d.id && row.id && String(d.id) === String(row.id))
-  );
+// 每次核对用新的数组。索引仅引用本次结果，不跨项目或登录复用任务。
+const riskLists = new WeakMap();
+function riskFor(row) {
+  let byTask = riskLists.get(currentDelays);
+  if (!byTask) {
+    byTask = new Map();
+    for (const d of currentDelays) {
+      if (d.uid != null) byTask.set('u' + d.uid, d);
+      if (d.id) byTask.set('t' + d.id, d);
+    }
+    riskLists.set(currentDelays, byTask);
+  }
+  return byTask.get('u' + row.uid) || (row.id ? byTask.get('t' + row.id) : undefined);
+}
 const rowIdentity = (row) => row?.owner || row?.resourceAccount || '';
 const vendorHours = (row) => (row.vendorHours > 0 ? qty(row.vendorHours) + ' 小时' : '未提供');
 const deliveryProgress = (row) => (Number.isFinite(row.vendorProgress) ? pct(row.vendorProgress) : '未反馈');
@@ -1154,6 +1218,7 @@ function rowFacts(row) {
   const risk = riskFor(row);
   const fields = [];
   const approved = risk?.baseline || row.baselineFinish?.slice(0, 10);
+  if (row.pendingBinding) fields.push(['编号状态', '待补回 #' + row.id + '，确认同步后才会写入主计划']);
   const stamp = (val) => val?.slice(0, 10) || '—';
   const hasDates = !!(
     risk ||
@@ -1319,6 +1384,7 @@ Object.assign(actions, {
 
 function showDetail(i) {
   const t = preview.items[i];
+  const effort = effortFor(t);
   const original = preview.rows.find((r) => (t.uid && t.uid === r.uid) || (t.id && t.id === r.id));
   const r = original && t.vendor && !original.vendor ? { ...original, vendor: t.vendor } : original;
   const stage = state.executions.find((e) => String(e.id) === String(t.execution));
@@ -1326,7 +1392,7 @@ function showDetail(i) {
     禅道编号: t.id ? '#' + t.id : '',
     执行: stage?.name,
     业务类型: r?.type,
-    计划负责人: rowIdentity(r) && personLabel(rowIdentity(r)),
+    [effort ? '原计划负责人' : '计划负责人']: rowIdentity(r) && effortName(effort?.people, rowIdentity(r)),
     当前开始: r?.start,
     当前完成: r?.finish,
     估算工时: r?.estimate ? r.estimate + ' 小时' : '',
@@ -1341,8 +1407,9 @@ function showDetail(i) {
   const id = t.id || t.parentId;
   panel(
     '变更详情',
-    `${labelFor(t)}<h3>${esc(t.name)}</h3>${t.kind === 'create' ? '' : '<p>' + esc(t.reason) + '</p>'}
+    `${labelFor(t)}<h3>${esc(t.name)}</h3>${t.kind === 'create' || t.reason === effort?.reason ? '' : '<p>' + esc(t.reason) + '</p>'}
     ${'project' in t ? `<div class="compare"><div>Project<b>${value(t.field, t.project)}</b></div><div>禅道<b>${value(t.field, t.zentao)}</b></div></div>` : ''}
+    ${effort ? effortEntry(effort, r) : ''}
     <dl>${Object.entries(details)
       .filter(([, v]) => v)
       .map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`)
@@ -1363,7 +1430,7 @@ function selectedRow(i, entry) {
   const r = entry?.vendor && !original.vendor ? { ...original, vendor: entry.vendor } : original;
   const parent = workRows().find((row) => row.uid === r.parentUid);
   const fields = {
-    禅道任务: r.id && '#' + r.id,
+    禅道任务: r.id && (r.pendingBinding ? '待补回 #' : '#') + r.id,
     业务类型: r.summary
       ? r.id || entry?.kind === 'create'
         ? '父任务'
@@ -1467,7 +1534,7 @@ function showHelp() {
   panel(
     '使用帮助',
     `<div class="guide">${guide.map(([h, p], i) => `<div><span>${i + 1}</span><section><b>${h}</b><p>${p}</p></section></div>`).join('')}</div>
-   <details class="licenses"><summary>合序 3.1.6　·　开源许可</summary><div>
+   <details class="licenses"><summary>合序 3.1.7　·　开源许可</summary><div>
    ${[
      ['Manrope', 'Manrope-OFL'],
      ['Noto Sans SC', 'NotoSansSC-OFL'],
@@ -1905,7 +1972,7 @@ Object.assign(actions, {
   restore() {
     panel(
       '恢复这份主计划？',
-      `<p>将先备份当前文件，再将 ${esc(state.fileName)} 恢复到${state.restoreKind === 'verified' ? '已经核实但未完成切换时' : state.pending ? '本轮写入前' : '上次同步成功时'}的内容。之后的本地修改不会保留在恢复后的文件中。此操作不撤销禅道记录。</p>`,
+      `<p>将先备份当前文件，再将 ${esc(state.fileName)} 恢复到${state.restoreKind === 'verified' ? '已经核实但未完成切换时' : state.pending ? '本轮写入前' : '上次同步成功时'}的内容。之后的本地修改不会保留在恢复后的文件中。此操作不撤销禅道记录。</p><p>若要保留刚才的编辑，请取消恢复，先重新检查改动。</p>`,
       btn('close', '取消', '', 'outline') + btn('restore-confirm', '备份并恢复', 'History', 'primary')
     );
   },
@@ -2062,11 +2129,18 @@ const avatar = (text) => {
     ? '<span class="ghost">—</span>'
     : `<span class="person"><i class="face" style="--h:${(n.codePointAt(0) * 59 + 200) % 360}">${esc(Array.from(n)[0]?.toUpperCase())}</i>${esc(n)}</span>`;
 };
-const ownerName = (owner) =>
-  state.demo
-    ? { lin: '林远', chen: '陈意', xu: '许嘉' }[owner] || owner
-    : (screen === 'draft' ? projectDraft?.members : currentStaff?.members)?.find((m) => m.account === owner)
-        ?.realname || owner;
+const memberLists = new WeakMap();
+function ownerName(owner) {
+  if (state.demo) return { lin: '林远', chen: '陈意', xu: '许嘉' }[owner] || owner;
+  const members = screen === 'draft' ? projectDraft?.members : currentStaff?.members;
+  if (!members?.length) return owner;
+  let names = memberLists.get(members);
+  if (!names) {
+    names = new Map(members.map(m => [m.account, m.realname]));
+    memberLists.set(members, names);
+  }
+  return names.get(owner) || owner;
+}
 function crystal(color = 'blue', badge = '') {
   return `<span aria-hidden="true" class="crystal ${color}"><i></i><i></i><i></i>${badge ? `<span>${ico(badge, 22)}</span>` : ''}</span>`;
 }
@@ -2192,6 +2266,7 @@ function setup() {
      ${state.available ? btn('check', inspectLabel(), 'RefreshCw', 'primary large', ready ? '' : 'disabled') : btn('file', '选择主计划', 'FolderOpen', 'primary large')}
     </div></div>
     ${!state.demo && !state.desktop ? `<div class="callout caution">${ico('Monitor')}<div>未检测到桌面版 Microsoft Project。请使用已安装 Project 的 Windows 电脑，或先${btn('demo', '体验演示', '', 'text small')}。</div></div>` : ''}
+    ${state.restoreBackup ? `<div class="callout restore-backup" role="status">${ico('History')}<div><b>已恢复主计划，恢复前的文件备份在</b><br>${esc(state.restoreBackup)}</div></div>` : ''}
     ${state.handoff ? `<div class="callout">${ico('Check')}已选择交接记录 ${btn('forget-import', '取消导入', '', 'text small')}</div>` : ''}
     ${!state.executions.length ? `<div class="callout caution">没有可访问的执行（迭代）。请在禅道项目的「迭代」页核实，没有「添加执行」权限时请联系管理员。${btn('reload', '刷新', 'RotateCw', 'text')}</div>` : ''}
     ${state.fileName && !state.available ? statusNote('未找到本机主计划「' + state.fileName + '」。如果已移动文件，请点击主计划卡片重新选择原文件。',true) : ''}
@@ -2367,8 +2442,9 @@ function drawPlan() {
       ${ico(r.summary ? 'FolderClosed' : r.milestone ? 'Milestone' : 'SquareCheck', r.summary ? 17 : 15)}
       <span class="task-caption"><b title="${esc(r.name)}">${esc(r.name)}</b>
       ${
-        risk || r.vendor
+        risk || r.vendor || r.pendingBinding
           ? `<span class="row-badges">
+      ${r.pendingBinding ? `<small class="risk-flag" title="确认同步后才会写入主计划">待补回 #${esc(r.id)}</small>` : ''}
       ${r.vendor ? `<small class="vendor-flag" title="${esc(r.vendor)} · 交付进度 ${esc(deliveryProgress(r))}">外协</small>` : ''}
       ${risk ? `<small class="risk-flag" title="${esc(delayComparison(risk))}（自然日）">${esc(delayText(risk))}</small>` : ''}</span>`
           : ''
@@ -2384,7 +2460,10 @@ function drawPlan() {
   ${pages > 1 ? `<div class="paging">${ib('prev-task', '上一页', 'ChevronLeft')} ${tablePage} / ${pages} ${ib('next-task', '下一页', 'ChevronRight')}</div>` : ''}`;
 }
 
+const groupLists = new WeakMap();
 function grouped() {
+  const cached = groupLists.get(preview.items);
+  if (cached) return cached;
   const map = new Map(),
     records = [];
   const idFor = (it, i) => (it.id ? 'id.' + it.id : it.uid || 'i.' + i);
@@ -2406,7 +2485,9 @@ function grouped() {
     else map.set(fallback, { items: [it], i, cat: 'other' });
   }
   const sort = ['decision', 'other', 'out', 'in', 'keep'];
-  return [...map.values()].sort((a, b) => sort.indexOf(a.cat) - sort.indexOf(b.cat));
+  const groups = [...map.values()].sort((a, b) => sort.indexOf(a.cat) - sort.indexOf(b.cat));
+  groupLists.set(preview.items, groups);
+  return groups;
 }
 function tabs() {
   const list = grouped();
@@ -2509,7 +2590,7 @@ function comparison(group, rowMap) {
     }
   }
   return `<button class="diffrow ${cat}" data-act="${action}" data-index="${i}" title="${esc(main.reason)}">
-   <span class="diffname">${ico('ChevronRight', 15)}${ico(cat === 'decision' ? 'GitFork' : styleOf(t)[1], 18)}<b title="${esc(name)}">${esc(name)}</b>${main.id ? `<small>#${esc(main.id)}</small>` : ''}</span>
+   <span class="diffname">${ico('ChevronRight', 15)}${ico(cat === 'decision' ? 'GitFork' : styleOf(t)[1], 18)}<b title="${esc(name)}">${esc(name)}</b>${main.id ? `<small>${row?.pendingBinding ? '待补回 ' : ''}#${esc(main.id)}</small>` : ''}</span>
    ${displayFields ? `<span class="label">${content}${multiple}</span><span class="lhs">${a}</span><span class="dir">${ico(arrow, 19)}</span><span class="rhs">${b}</span>` : `<span class="desc">${esc(t.reason)}</span>`}
    <span class="act">${copyLabel ? `<span class="pill amber">${copyLabel}</span>` : labelFor(t)}</span></button>`;
 }
@@ -2626,6 +2707,7 @@ function review() {
     ${preview.missingBaseline && projectSummary?.hasBaseline !== false ? statusNote(preview.missingBaseline + ' 行尚未设置基线。批准后可在 Project 中为这些任务设置基线，不要覆盖已有批准记录。') : ''}
     ${riskSummary(currentDelays, projectSummary)}
     ${staffStrip(currentStaff)}
+    ${effortSummary()}
     <div class="plan-head"><div id="tabs" class="segments">${tabs()}</div><div class="input mini">${ico('Search', 16)}<input id="search" placeholder="搜索任务" type="search" value="${esc(search)}" aria-label="搜索核对任务"></div></div>
     ${preview.impact?.changes?.length ? `<div class="impact-strip">${ico('FileText', 18)}<span>Project 副本试算　<b>${preview.impact.changes.length}</b> 行变化${preview.impact.risks ? '，' + preview.impact.risks + ' 行涉及排程或资源' : ''}。原文件尚未修改。</span>${btn('impact', '查看影响', 'ChevronRight', 'text small')}</div>` : ''}
     <div id="entries">${filteredList()}</div>
@@ -2639,6 +2721,7 @@ function detail(i) {
   panel(
     '变更详情',
     `${labelFor(t)}<h3>${esc(t.name)}${t.id ? '　#' + esc(t.id) : ''}</h3><p>共 ${group.items.length} 处变化</p>
+ ${effortDetail(t)}
  <div class="details-list">${group.items
    .map(
      (item) => `<section><b>${esc(titles[item.field] || '处理说明')}</b><p>${esc(item.reason)}</p>
@@ -2691,23 +2774,25 @@ function showImpact(decision) {
 function personDecision(item, pos, total, card) {
   const chooseSite = item.options.includes('zentao');
   const canAssign = item.projectAction === 'push';
+  const people = effortFor(item)?.people;
+  const name = (account) => effortName(people, account);
   const title = canAssign ? '处理人员冲突' : item.source === 'finishedBy' ? '核对实际完成人' : '核对负责人';
   const source = item.source === 'finishedBy' ? '禅道实际完成人' : '禅道当前处理人';
   const evidence = [
     ['任务状态', item.status],
-    ['当前处理人', item.assignee ? personLabel(item.assignee) : '无'],
+    ['当前处理人', item.assignee ? name(item.assignee) : '无'],
     [
       '实际完成人',
       item.evidence === 'uncertain'
         ? '待核实'
         : item.finishedBy
-          ? personLabel(item.finishedBy)
+          ? name(item.finishedBy)
           : ['已完成', '已关闭'].includes(item.status)
             ? '未提供'
             : '',
     ],
     ['实际完成', item.finishedDate],
-    ['关闭人', item.closedBy && personLabel(item.closedBy)],
+    ['关闭人', item.closedBy && name(item.closedBy)],
   ];
   panel(
     `<span class="badge-fork">${ico('GitFork', 22)}</span>${title}<small>${pos} / ${total}</small>`,
@@ -2716,10 +2801,11 @@ function personDecision(item, pos, total, card) {
       .filter(([, v]) => v)
       .map(([k, v]) => `<span>${k} <b>${esc(v)}</b></span>`)
       .join('')}</div>
-    ${canAssign ? `<div class="previous">${ico('History', 16)}上次计划负责人　${esc(personLabel(item.base))}</div>` : ''}
+    ${effortDetail(item)}
+    ${canAssign ? `<div class="previous">${ico('History', 16)}上次计划负责人　${esc(name(item.base))}</div>` : ''}
     <div class="compare-cards ${chooseSite ? '' : 'one'}">
-    ${card('project', 'Project 计划负责人', personLabel(item.project), canAssign ? '按计划改派禅道' : '保留计划负责人')}
-    ${chooseSite ? card('zentao', source, personLabel(item.zentao), '更新计划负责人') : ''}</div>
+    ${card('project', 'Project 计划负责人', name(item.project), canAssign ? '按计划改派禅道' : '保留计划负责人')}
+    ${chooseSite ? card('zentao', source, name(item.zentao), '更新计划负责人') : ''}</div>
     <p class="person-note">${canAssign ? '按计划改派会修改线上任务。采用禅道值仅更新 Project。' : chooseSite ? '两种选择都不会改变禅道指派。保留后，同一差异不会重复提醒。' : '请先核对禅道任务详情、历史及工时。信息不足时请选择本次跳过。'}</p>`,
     btn('skip', '本次跳过', '', 'text left') +
       siteTask(item.id) +

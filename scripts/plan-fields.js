@@ -98,12 +98,23 @@ function addIssue(plan, row, reason) {
   });
   plan.blocked = true;
 }
+// 补充字段按 UID 合并。数组保持原顺序，临时索引随本轮清单释放，不进入提交指纹。
+const adjustmentIndex = new WeakMap();
 export function fieldEdits(plan, uid, fields) {
   if (!Object.keys(fields).length) return;
-  plan.adjustments ??= [];
-  let edit = plan.adjustments.find((e) => e.uid === uid);
-  if (!edit) plan.adjustments.push((edit = { uid, fields: {} }));
-  Object.assign(edit.fields, fields);
+  const edits = (plan.adjustments ??= []);
+  let byUid = adjustmentIndex.get(edits);
+  if (!byUid) {
+    byUid = new Map(edits.map(e => [e.uid, e]));
+    adjustmentIndex.set(edits, byUid);
+  }
+  const edit = byUid.get(uid);
+  if (edit) Object.assign(edit.fields, fields);
+  else {
+    const next = { uid, fields: { ...fields } };
+    edits.push(next);
+    byUid.set(uid, next);
+  }
 }
 
 // 仅操作本轮工作副本。已有同事的资源不能因重名被替换。
@@ -187,6 +198,9 @@ export function attachResources(ctx, original, rows, current, base, plan, resour
   const creates = new Map(plan.creates.map((c) => [c.uid, c]));
   const updates = new Map(plan.updates.map((u) => [u.uid, u.fields]));
   const ignored = new Set(plan.deferredIds);
+  const reviewed = new Set(plan.effortReviews?.map(r => r.id));
+  const parentsReceivingChildren = new Set(plan.additions.map(a => a.parentId));
+  const childrenWithBudget = new Set(rows.filter(c => c.vendorHours > 0).map(c => c.parentUid));
   const diff = userList.filter((u) => linked.get(u.account)?.name !== resourceDisplay(u));
   const users = new Set(userList.map((u) => u.account));
   const unlisted = new Set();
@@ -235,7 +249,7 @@ export function attachResources(ctx, original, rows, current, base, plan, resour
         !row.id &&
         !raw.vendorHours &&
         planned > 0 &&
-        !rows.some((c) => c.parentUid === row.uid && c.vendorHours > 0)
+        !childrenWithBudget.has(row.uid)
       )
         adjust.vendorHours = planned;
       if (remote) {
@@ -264,7 +278,7 @@ export function attachResources(ctx, original, rows, current, base, plan, resour
       fieldEdits(plan, row.uid, adjust);
       continue;
     }
-    if (plan.additions.some((a) => a.parentId === row.id)) continue;
+    if (parentsReceivingChildren.has(row.id)) continue;
     const who = update.owner ?? row.owner;
     let account;
     const sameOwner =
@@ -287,7 +301,10 @@ export function attachResources(ctx, original, rows, current, base, plan, resour
       people = row.nativeAssignments || 0;
     const changed = existing !== account;
     const activeWork = Number(row.actual) > 0 || row.actualStart || row.actualFinish;
-    if (changed && !(sameOwner && !prior.resourceAccount)) {
+    // 接力任务的分配由报工证据单独决定，不能再按计划负责人替换原资源。
+    if (reviewed.has(row.id)) {
+      if (update.native?.allocations || update.resourceAccount) needDirectory = true;
+    } else if (changed && !(sameOwner && !prior.resourceAccount)) {
       if (people > 1 || (people && !existing)) {
         warn(row, '已有手工或多人资源分配，保留人员和投入比例；计划负责人只用于本次禅道指派。');
       } else if (activeWork && existing) {

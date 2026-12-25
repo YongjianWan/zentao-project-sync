@@ -1,13 +1,13 @@
 ---
 name: zentao-project-sync
 display_name: 合序 · 项目同步助手
-version: 3.1.6
+version: 3.1.7
 description: 工程项目从标准 Microsoft Project 主计划发布任务到禅道，核对执行进度、分阶段同步、处理冲突和中断恢复。使用随包提供的合序桌面助手。
 license: 内部许可
 metadata:
   audience: ai
   validation: offline-checked-live-pending
-  version: "3.1.6"
+  version: "3.1.7"
 ---
 
 # 合序项目同步

@@ -62,7 +62,7 @@ for (const [file] of manifest) {
 xml += '</ComponentGroup></Fragment></Wix>';
 fs.writeFileSync(path.join(stage,'Payload.wxs'),xml);
 run(path.join(wix,'candle.exe'),['-nologo','-arch','x64','-out',stage + path.sep,'windows/Installer.wxs',path.join(stage,'Payload.wxs')]);
-const filename = path.join(stage, '合序-3.1.6-测试版-x64.msi');
+const filename = path.join(stage, '合序-3.1.7-测试版-x64.msi');
 run(path.join(wix,'light.exe'),['-nologo','-cultures:zh-cn','-ext',path.join(wix,'WixUIExtension.dll'),
   '-out', filename,path.join(stage,'Installer.wixobj'),path.join(stage,'Payload.wixobj')]);
 console.log('MSI', filename, fs.statSync(filename).size, createHash('sha256').update(fs.readFileSync(filename)).digest('hex'));

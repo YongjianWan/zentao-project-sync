@@ -292,7 +292,63 @@ function previewDraft(params) {
     },
   };
 }
+function previewEfforts(params) {
+  lastPreview = params;
+  const choice = params.choices['owner.test'];
+  const waiting = mode === 'effort' && !choice;
+  const row = { uid: 5, id: '105', name: rows[4].name };
+  const facts = {
+    ...row, state: waiting ? 'review' : 'ready',
+    reason: waiting ? '已报工按禅道日志核实，剩余安排以重新核对为准。' : '核实两人的工时，保留原有投入。',
+    people: [
+      { account: 'lin', realname: '林远', actual: 8, remaining: 0 },
+      { account: 'lin2', realname: '林远', actual: 0, remaining: 2 },
+    ],
+  };
+  const effortReviews = [facts];
+  const items = waiting ? [{
+    ...row, field:'owner', code:'owner.test', kind:'conflict', reason:'执行人与计划负责人不同，请核对负责人。',
+    project:'lin', zentao:'lin2', assignee:'lin2', projectAction:'keep', options:['project','zentao','skip'],
+  }] : [
+    {...row, field:'native', kind:'pull', project:'0 / 10 h', zentao:'8 / 2 h', reason:'核对资源投入。'},
+    {...row, field:'assignee', kind:'pull', project:'lin', zentao:'lin2', reason:'更新当前处理人。'},
+  ];
+  if (choice === 'zentao')
+    items.unshift({...row, field:'owner', kind:'pull', project:'lin', zentao:'lin2', reason:'更新计划负责人。'});
+  const counts = { pull: waiting ? 0 : 1, push:0, create:0, split:0, warning:0, issue:0, conflict: waiting ? 1 : 0, recover:0 };
+  if (mode === 'effort-protected') {
+    const other = {uid:3, id:'103', name:rows[2].name};
+    const reason = '外部交付期保留不变，仅核对内部跟进工时。';
+    items.push({...other,kind:'warning',field:'native',reason});
+    counts.warning++;
+    effortReviews.push({...other,state:'protected',reason,people:[{account:'lin2',actual:1,remaining:1}]});
+    effortReviews.push({uid:2,id:'102',name:rows[1].name,state:'protected',reason:'无权读取报工明细。',people:[]});
+    for (let i = 0; i < 90; i++)
+      effortReviews.push({
+        ...facts, uid:200+i, id:String(200+i), name:'长任务名'.repeat(15)+'<img src=bad>',
+        people:[{account:'a'.repeat(80)+'<svg>',realname:'<img src=bad>',actual:0.5,remaining:0}],
+      });
+  }
+  lastToken = waiting ? null : 'sync-' + ++serial;
+  return {
+    ...bound,
+    preview: {
+      rows:published, counts, items, effortReviews, mapping:bound.mapping,
+      canApply:!waiting, blocked:waiting, token:lastToken,
+    },
+  };
+}
 function previewChanges(params) {
+  if (mode.startsWith('effort')) return previewEfforts(params);
+  if (mode === 'recovered') {
+    const target = { ...published[1], pendingBinding: true };
+    return { ...bound, pending:true, preview:{
+      ...common, mapping:bound.mapping, rows:published.map(r=>r.uid===target.uid ? target : r),
+      items:[{kind:'pull',id:target.id,uid:target.uid,name:target.name,reason:'本轮补回绑定。'}],
+      counts:{ create:0, pull:0, push:0, warning:0, split:0, issue:0, conflict:0, recover:1 },
+      canApply:true, pending:true, token:'demo-recover',
+    }};
+  }
   const code = 'tx.schedule.mock';
   const choice = mode === 'changed-dates' ? '' : params.choices[code] || '';
   const schedule = {
@@ -382,6 +438,11 @@ function respond(key, params) {
   }
   if (key === 'project/preview') return previewDraft(params);
   if (key === 'preview') return previewChanges(params);
+  if (key === 'restore' && mode === 'restore') {
+    assert.equal(params.restoreId,'current');
+    assert.equal(params.confirm,true);
+    return { ...bound,restoreBackup:'D:/example/backups/'+'a'.repeat(68)+'.mpp' };
+  }
   if (key === 'project/commit' || key === 'commit') {
     assert.equal(params.confirm, true);
     assert.ok(lastToken);
@@ -740,6 +801,88 @@ async function schedule() {
   assert.equal(writes.length, 4);
 }
 
+async function effortReview() {
+  const before = writes.length;
+  await load(bound, 'effort');
+  await tap('check');
+  await show('.effort-list[open]', '待核对');
+  await tap('decide-first');
+  await show('.person-box .effort-entry', '林远 · lin2');
+  await shot('14-effort-owner', '#dialog[open]', [1440, 390, 320]);
+  await $('[data-choice=project]').click();
+  await tap('adopt');
+  await visible('.heading [data-act=commit]');
+  await show('.effort-list[open]', '已核实');
+  assert.equal(lastPreview.choices['owner.test'], 'project');
+  assert.match(await $('.effort-head').innerText(), /计划负责人\s+林远 · lin$/);
+  const data = await $('.effort-entry tbody').locator('tr').evaluateAll((rows) =>
+    rows.map((r) => Array.from(r.cells, (cell) => cell.textContent.trim()))
+  );
+  assert.deepEqual(data, [['林远 · lin', '8', '0'], ['林远 · lin2', '0', '2']]);
+  await tap('detail');
+  await show('#dialog[open] .effort-entry', '核实两人的工时');
+  await tap('close');
+  await tap('revert-choices');
+  await visible('.diffrow.decision');
+  await tap('decide');
+  await $('[data-choice=zentao]').click();
+  await tap('adopt');
+  await visible('.heading [data-act=commit]');
+  assert.equal(lastPreview.choices['owner.test'], 'zentao');
+  assert.match(await $('.effort-head').innerText(), /计划负责人\s+林远 · lin2$/);
+  await shot('15-effort-ready', '.effort-entry', [1440, 390, 320]);
+  await load(bound, 'effort-protected');
+  await tap('check');
+  await show('.effort-list summary', '2 项保留原生工时');
+  assert.equal(await $('.effort-list').evaluate((e) => e.open), false);
+  await $('.effort-list summary').click();
+  await show('.effort-rows', '无权读取报工明细');
+  assert.equal(await page.locator('.effort-rows img, .effort-rows table svg').count(), 0);
+  assert.equal(await page.locator('.effort-entry').filter({hasText:'无权读取'}).locator('table').count(),0);
+  await shot('16-effort-many', '.effort-rows', [1440, 390, 320]);
+  await page.setViewportSize({width:320,height:750});
+  assert.ok(await $('.effort-rows').evaluate((e) => e.scrollHeight > e.clientHeight && e.scrollWidth === e.clientWidth));
+  await $('.diffrow.other').click();
+  await show('#dialog[open] .effort-entry','内部跟进工时');
+  await show('#dialog[open] .effort-entry','保留原生工时');
+  assert.equal((await $('#dialog[open]').innerText()).split('外部交付期保留不变').length, 2);
+  await tap('close');
+  await page.setViewportSize({width:1440,height:900});
+  assert.equal(writes.length, before);
+  console.log('PASS effort review before/after owner choice, same names, multiple tasks, protected logs, external work and no extra writes');
+}
+
+async function recoveryViews() {
+  await page.setViewportSize({width:1440,height:900});
+  const before = writes.length;
+  inspectKind = 'bound';
+  await load({ ...bound, pending:true },'recovered');
+  await tap('check');
+  await visible('.review');
+  await $('#search').fill('102');
+  await show('.diffname','待补回 #102');
+  await tap('detail');
+  await show('#dialog[open]','确认同步后才会写入主计划');
+  await tap('close');
+  await tap('nav-back');
+  await visible('.dashboard');
+  await $('#task-search').fill('102');
+  await show('.planrow .risk-flag','待补回 #102');
+  await shot('17-pending', '.planrow',[1440,390,320]);
+  assert.equal(writes.length,before);
+  await page.setViewportSize({width:1440,height:900});
+  await load({...bound,restoreId:'current',restoreKind:'verified'},'restore');
+  await tap('transfer');
+  await tap('restore');
+  await show('#dialog[open]','保留刚才的编辑');
+  await tap('restore-confirm');
+  await show('.restore-backup','D:/example/backups/');
+  await shot('18-backup','.restore-backup',[1440,390,320]);
+  assert.equal(writes.length,before);
+  await page.setViewportSize({width:1440,height:900});
+  inspectKind = 'new';
+  console.log('PASS pending ID search, details, return and original restore flow with backup location');
+}
 async function otherPaths() {
   await load(base, 'large');
   await tap('discover');
@@ -803,6 +946,8 @@ try {
   await desktopPickers();
   await firstPublish();
   await schedule();
+  await effortReview();
+  await recoveryViews();
   await otherPaths();
   assert.deepEqual(errors, []);
   assert.deepEqual(failures, []);

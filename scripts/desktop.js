@@ -41,6 +41,7 @@ export function validLocalFile(file, ext = '.mpp') {
   if (
     typeof file !== 'string' ||
     !path.isAbsolute(file) ||
+    (process.platform === 'win32' && !/^[a-z]:[/\\]/i.test(file)) ||
     path.extname(file).toLowerCase() !== ext ||
     /^[/\\]{2}/.test(file) ||
     file.slice(2).includes(':') ||
@@ -152,6 +153,7 @@ export const desktop = {
 export function validateSavePath(file) {
   if (!file) return null;
   if (typeof file !== 'string' || !path.isAbsolute(file) || path.extname(file).toLowerCase() !== '.mpp' ||
+      (process.platform === 'win32' && !/^[a-z]:[/\\]/i.test(file)) || /[\x00-\x1f]/.test(file) ||
       /^[/\\]{2}/.test(file) || file.slice(2).includes(':') || fs.existsSync(file))
     throw new Error('请在本机目录选择一个尚不存在的 MPP 文件。');
   return path.resolve(file);

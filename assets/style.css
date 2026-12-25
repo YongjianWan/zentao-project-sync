@@ -1891,6 +1891,11 @@ button.diffrow:active {
 .callout > span {
   flex: 1;
 }
+.restore-backup > div {
+  min-width: 0;
+  user-select: text;
+  overflow-wrap: anywhere;
+}
 .callout > .icon {
   color: var(--blue);
 }
@@ -4185,7 +4190,7 @@ button.draft-row:hover, button.draft-row:focus-visible { background: #f4f8ff; co
 /* 任务和项目分开显示日期偏差，折叠后仍可看到数量及口径。 */
 .risk-list, .staff-strip, .provision-facts, .schedule-box, .plan-overview > .callout,
 .review > .callout[role=status], .receipt > .callout[role=status] { margin: 14px 0 }
-.risk-list, .staff-strip {
+.risk-list, .staff-strip, .effort-list {
   border-radius: 12px;
   border: 1px solid #d7e4f4;
   background: #f3f8ff;
@@ -4193,7 +4198,7 @@ button.draft-row:hover, button.draft-row:focus-visible { background: #f4f8ff; co
   font-size: 13px;
 }
 .risk-list { background: #fff8ed; border-color: #f4dfbe; color: #8b4e0e }
-.risk-list summary, .staff-strip summary {
+.risk-list summary, .staff-strip summary, .effort-list summary {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -4201,8 +4206,8 @@ button.draft-row:hover, button.draft-row:focus-visible { background: #f4f8ff; co
   gap: 5px 11px;
   list-style: none;
 }
-.risk-list summary strong, .staff-strip summary b { font-size: 14px }
-.risk-list summary:after, .staff-strip summary:after {
+.risk-list summary strong, .staff-strip summary b, .effort-list summary strong { font-size: 14px }
+.risk-list summary:after, .staff-strip summary:after, .effort-list summary:after {
   content: '';
   margin: -3px 4px 0 auto;
   width: 7px;
@@ -4211,7 +4216,25 @@ button.draft-row:hover, button.draft-row:focus-visible { background: #f4f8ff; co
   border-bottom: 1.8px solid currentColor;
   transform: rotate(45deg);
 }
-.risk-list[open] summary:after, .staff-strip[open] summary:after { transform: rotate(225deg); margin-top: 3px }
+.risk-list[open] summary:after, .staff-strip[open] summary:after, .effort-list[open] summary:after { transform: rotate(225deg); margin-top: 3px }
+.effort-list { margin: 14px 0 }
+.effort-list summary span { color: #8b4e0e }
+.effort-rows { max-height: clamp(180px, 31vh, 380px); overflow: auto; background: white; border-radius: 0 0 12px 12px }
+.effort-entry { font-size: 13px; color: var(--second); overflow-wrap: anywhere; padding: 10px 16px; border-top: 1px solid var(--line) }
+.effort-head { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap }
+.effort-head strong { font-size: 14px; color: var(--ink) }
+.effort-entry table { table-layout: fixed; border-collapse: collapse; width: 100%; margin-top: 6px }
+.effort-entry th, .effort-entry td { text-align: right; padding: 3px 0 }
+.effort-entry thead th { font-weight: 500; color: var(--second) }
+.effort-entry th:first-child { text-align: left; width: 46% }
+.effort-entry tbody tr { border-top: 1px solid var(--softline); color: var(--ink) }
+.effort-entry tbody th { font-weight: 560 }
+.effort-entry td:last-child { font-weight: 650; color: var(--deep) }
+.effort-entry p, .modal-content .effort-entry p { margin: 5px 0 0; font-size: 13px; line-height: 1.5 }
+.modal-content .effort-entry { padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; margin-top: 12px; background: white }
+dialog[open]:has(.effort-entry) { display: flex; flex-direction: column; overflow: hidden }
+dialog:has(.effort-entry) .modal-content { min-height: 0; overflow-y: auto; overscroll-behavior: contain }
+dialog:has(.effort-entry) :is(.modal-head,.modal-foot) { flex: none }
 .risk-list > p, .staff-strip .team-summary { margin: 0 16px 14px }
 .staff-strip .team-summary > div { display: none }
 .risk-list > p { color: #785b32 }

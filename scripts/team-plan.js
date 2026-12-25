@@ -13,23 +13,25 @@ export async function previewTeam(ctx, plan) {
     needed.get(String(eid)).push(account);
   };
   for (const action of plan.creates) add(action.body.executionID, action.body.assignedTo);
+  const assignments = new Map();
+  for (const i of plan.items)
+    if (i.kind === 'push' && i.field === 'owner') assignments.set(i.id, i.execution);
   for (const action of plan.pushes)
     if (action.body.assignedTo)
-      add(
-        plan.items.find((i) => i.kind === 'push' && i.id === action.id && i.field === 'owner')?.execution,
-        action.body.assignedTo
-      );
+      add(assignments.get(action.id), action.body.assignedTo);
   if (!needed.size) return;
   const ids = unique([...needed.values()].flat());
   const members = ids.map((account) => ({ account, realname: directory.get(account) }));
   const before = await site.listProjectMembers(ctx.projectId);
   check(Array.isArray(before), '未取得项目成员，无法验证新指派。');
-  const addProject = ids.filter((u) => !before.includes(u));
+  const present = new Set(before);
+  const addProject = ids.filter((u) => !present.has(u));
   const byExecution = [];
   for (const [execution, users] of needed) {
     const existing = await site.listExecutionMembers(execution);
     check(Array.isArray(existing), '未取得执行成员，无法验证新指派。');
-    const missing = unique(users).filter((u) => !existing.includes(u));
+    const listed = new Set(existing);
+    const missing = unique(users).filter((u) => !listed.has(u));
     if (missing.length) byExecution.push({ execution, accounts: missing });
   }
   const added = unique([...addProject, ...byExecution.flatMap((e) => e.accounts)]);
@@ -53,11 +55,13 @@ export async function previewTeam(ctx, plan) {
 }
 export async function applyTeam(ctx, staffing) {
   const site = ctx.team;
-  const verify = (rows, expected) =>
+  const verify = (rows, expected) => {
+    const actual = new Set(Array.isArray(rows) ? rows : []);
     check(
-      Array.isArray(rows) && expected.every((a) => rows.includes(a)),
+      Array.isArray(rows) && expected.every((a) => actual.has(a)),
       '加入成员后未能核实完整名单，已停止下发，请核对项目和执行权限。'
     );
+  };
   if (staffing.addProject.length) {
     await ctx.check?.('remote');
     await site.ensureProjectMembers(ctx.projectId, staffing.addProject);

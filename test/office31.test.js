@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepareTemplate, previewPlan, writePlan } from '../scripts/office.js';
 
@@ -99,4 +101,93 @@ test('外部进度允许未知或零，预计日期镜像接受空字符串和�
   ])
     await assert.rejects(writePlan(source, target, { ...edit(f), directory }), /找不到/);
   assert.ok(!fs.existsSync(target));
+});
+
+test('按人回填核实目录、每人每天的投入及唯一剩余分配，禁止同时换掉原资源', async () => {
+  const first = { account: 'person-a', actual: 8, remaining: 0, days: [{ date: '2027-08-16', hours: 8 }] };
+  const next = { account: 'person-b', actual: 0, remaining: 2, days: [] };
+  const base = {
+    status: 'doing', consumed: 8, left: 2, realStarted: '2027-08-16 08:00:00', finishedDate: '',
+    allocations: [first, next],
+  };
+  const patch = (native, more = {}) => ({ ...edit({ native, ...more }), directory });
+  const done = {
+    ...base, status: 'done', consumed: 10, left: 0, finishedDate: '2027-08-17 10:00:00',
+    allocations: [first, { ...next, actual: 2, remaining: 0, days: [{ date: '2027-08-17', hours: 2 }] }],
+  };
+  const malformed = [
+    null, [], {}, [first], [first, next, next], [{ ...first, account: 'Person-A' }, next],
+    [{ ...first, account: '同名' }, next], [{ ...first, days: [] }, next],
+    [{ ...first, actual: -1 }, next], [first, { ...next, remaining: Infinity }],
+    [first, { ...next, actual: NaN }], [{ ...first, actual: '8' }, next],
+    [{ ...first, remaining: 1 }, { ...next, remaining: 1 }], [first, { ...next, remaining: 1 }],
+    [{ ...first, days: [{ date: '2027-08-16', hours: 4 }, { date: '2027-08-16', hours: 4 }] }, next],
+    [{ ...first, days: [{ date: '2027-02-29', hours: 8 }] }, next],
+    [{ ...first, days: [{ date: '2027-08-15', hours: 8 }] }, next],
+    [{ ...first, days: [{ date: '2027-08-16', hours: 8, work: '不下发日志正文' }] }, next],
+    [first, { ...next, resourceUid: 1 }],
+  ];
+  for (const change of [
+    ...malformed.map((allocations) => patch({ ...base, allocations })),
+    edit({ native: base }), patch({ ...base, consumed: 7 }),
+    patch({ ...base, historyConfirmed: true }), patch(base, { resourceAccount: 'person-b' }),
+    patch(base, { vendor: '外协' }), patch({ ...done, finishedDate: '2027-08-16 17:00:00' }),
+    { additions: [{ native: base }], directory },
+  ]) {
+    for (const result of [() => previewPlan(source, change), () => writePlan(source, target, change)])
+      await assert.rejects(result(), (e) => e.allocation === true && e.message.includes('工时归属'));
+  }
+  for (const entry of [patch(base, { owner: 'person-b' }), patch(done)]) {
+    const before = structuredClone(entry);
+    // 使用不存在的文件，确保合法分配通过参数校验且测试过程不会打开 Project。
+    await assert.rejects(previewPlan(source, entry), /找不到主计划/);
+    await assert.rejects(writePlan(source, target, entry), /找不到主计划/);
+    assert.deepEqual(entry, before);
+  }
+  assert.ok(!fs.existsSync(target));
+});
+
+if (process.platform === 'win32') test('两人接力自动生成两段时可复核，额外拆分或受保护工时仍须保留', () => {
+  // 只载入两个纯读取函数，测试对象不含 COM。避免运行桥的启动入口或打开任何计划。
+  const source = String.raw`
+    $ErrorActionPreference='Stop'
+    $ProgressPreference='SilentlyContinue'
+    $schema31=$true
+    $tokens=$null
+    $errors=$null
+    $body=[IO.File]::ReadAllText((Join-Path (Get-Location) 'office-bridge.ps1'))
+    $ast=[Management.Automation.Language.Parser]::ParseInput($body,[ref]$tokens,[ref]$errors)
+    if($errors){throw 'parse'}
+    foreach($fn in $ast.EndBlock.Statements) {
+        if($fn -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $fn.Name -in @('Get-PlanTimestamp','Add-ExecutionFields')) {
+            . ([scriptblock]::Create($fn.Extent.Text))
+        }
+    }
+    $start=[datetime]::new(2027,8,16,8,0,0)
+    $a=@{UniqueID=11;ResourceUniqueID=1;Start=$start;Finish=$start.AddHours(9);Delay=0;Units=1}
+    $b=@{UniqueID=12;ResourceUniqueID=2;Start=$start.AddDays(1);Finish=$start.AddHours(26);Delay=480;Units=1}
+    $task=@{Type=1;Active=$true;Assignments=@($a,$b);SplitParts=@($a,$b)}
+    function Read-Allocation {
+        $row=[ordered]@{}
+        Add-ExecutionFields $row $task
+        return $row
+    }
+    $row=Read-Allocation
+    if (!$row.allocationSafe -or !$row.nativeRisk -or !$row.allocationShape) {throw 'handover'}
+    $b.Delay=540
+    if ((Read-Allocation).allocationShape -eq $row.allocationShape) {throw 'delay'}
+    $b.ActualWorkProtected=60
+    if ((Read-Allocation).allocationSafe) {throw 'protected'}
+    $b.ActualWorkProtected=0
+    $task.SplitParts+=@($b)
+    if ((Read-Allocation).allocationSafe) {throw 'manual split'}
+    [Console]::Write('ok')
+  `;
+  const ps = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const result = execFileSync(ps, [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
+    '-EncodedCommand', Buffer.from(source, 'utf16le').toString('base64'),
+  ], { cwd: fileURLToPath(new URL('../scripts/', import.meta.url)), windowsHide: true, timeout: 20000, encoding: 'utf8' });
+  assert.equal(result, 'ok');
 });

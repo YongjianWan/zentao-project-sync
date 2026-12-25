@@ -25,6 +25,8 @@ const cols = [
   'baselineWork',
   'predecessors',
   'nativeResources',
+  'allocationShape',
+  'allocationSafe',
   'resourceAccount',
   'overallocated',
   'taskType',
@@ -64,7 +66,7 @@ const sameWork = (a, b) =>
 const shrink = (row) =>
   row &&
   Object.fromEntries(
-    Object.entries(pick(row)).filter(([k]) => !['predecessors', 'nativeResources'].includes(k))
+    Object.entries(pick(row)).filter(([k]) => !['predecessors', 'nativeResources', 'allocationShape', 'allocationSafe'].includes(k))
   );
 const desc = (row) => row && (row.id ? '#' + row.id + ' ' : '') + row.name;
 
@@ -188,6 +190,7 @@ export async function forecastNative(ctx, source, file, original, plan, recover,
     resources = [];
   const deferred = new Set(plan.deferredIds);
   const newParents = new Set(edits.additions.map((r) => r.parentId));
+  const additionsById = new Map(edits.additions.map(r => [r.id, r]));
   for (const row of rows) {
     const old = positions.get(row.uid);
     const key = old ? 'u' + row.uid : 'i' + row.id;
@@ -230,7 +233,7 @@ export async function forecastNative(ctx, source, file, original, plan, recover,
         );
       if (row.overallocated && !old.overallocated) reasons.push('资源过度分配');
     } else {
-      const added = edits.additions.find((r) => r.id === row.id);
+      const added = additionsById.get(row.id);
       check(added && byId.get(added.parentId)?.uid === row.parentUid, '试算后的子任务未落在原父行。');
       checkNativeTarget(row, added.native);
       if (row.start !== added.start || row.finish !== added.finish) reasons.push('子任务日期');

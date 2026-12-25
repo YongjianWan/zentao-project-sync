@@ -71,11 +71,14 @@ function invalidRange(a, stage) {
     return '超过执行日期范围，请先核对执行起止日';
   return '';
 }
-function mergePush(plan, row, dates, reason) {
-  let push = plan.pushes.find((p) => p.id === row.id);
-  if (!push) plan.pushes.push((push = { uid: row.uid, id: row.id, body: {} }));
+function mergePush(plan, pushes, row, dates, reason) {
+  let push = pushes.get(row.id);
+  if (!push) {
+    push = { uid: row.uid, id: row.id, body: {} };
+    plan.pushes.push(push);
+    pushes.set(row.id, push);
+  }
   Object.assign(push.body, dates);
-  plan.items = plan.items.filter((i) => !(i.uid === row.uid && i.kind === 'same'));
   plan.items.push({ kind: 'push', id: row.id, uid: row.uid, name: row.name, field: 'schedule', reason });
 }
 export function reconcileSchedule(ctx, original, base, current, plan, projection) {
@@ -88,15 +91,21 @@ export function reconcileSchedule(ctx, original, base, current, plan, projection
   const pending = [],
     deferred = new Set(plan.deferredIds || []);
   const freshRows = projection?.output.rows || original;
+  const pushes = new Map(plan.pushes.map(p => [p.id, p]));
+  const replaced = new Map();
+  const originalsById = plan.additions.length && new Map(original.map(r => [r.id, r]));
+  const addedById = plan.additions.length && new Map(freshRows.map(r => [r.id, r]));
+  let createItems, hasBase;
   for (const added of plan.additions) {
+    const parent = originalsById.get(added.parentId);
     if (
       !added.vendor ||
       added.vendorHours ||
       added.summary ||
-      original.some((r) => r.id === added.parentId && r.vendor === added.vendor && r.vendorHours > 0)
+      (parent?.vendor === added.vendor && parent.vendorHours > 0)
     )
       continue;
-    const projected = freshRows.find((r) => r.id === added.id);
+    const projected = addedById.get(added.id);
     if (projected) added.vendorHours = supplierHours(projected);
   }
   for (const afterRow of freshRows) {
@@ -114,7 +123,8 @@ export function reconcileSchedule(ctx, original, base, current, plan, projection
       const proposed = pair(afterRow);
       if (proposed.start !== create.body.estStarted || proposed.finish !== create.body.deadline) {
         const error = invalidRange(proposed, stages.get(String(create.body.executionID)));
-        if (Object.keys(base.bindings).length) {
+        hasBase ??= Object.keys(base.bindings).length > 0;
+        if (hasBase) {
           pending.push({
             row: { uid: beforeRow.uid, name: beforeRow.name },
             prev: pair(beforeRow),
@@ -126,7 +136,8 @@ export function reconcileSchedule(ctx, original, base, current, plan, projection
           });
         } else check(!error, '新任务「' + afterRow.name + '」在 Project 重算后' + error + '。');
         Object.assign(create.body, { estStarted: proposed.start, deadline: proposed.finish });
-        const item = plan.items.find((i) => i.uid === afterRow.uid && i.kind === 'create');
+        createItems ??= new Map(plan.items.filter(i => i.kind === 'create').map(i => [i.uid, i]));
+        const item = createItems.get(afterRow.uid);
         if (item) item.reason += '。按试算结果发布 ' + proposed.start + ' 至 ' + proposed.finish + '。';
       }
       continue;
@@ -162,13 +173,14 @@ export function reconcileSchedule(ctx, original, base, current, plan, projection
       return true;
     });
     if (!due.length) continue;
-    const post = plan.pushes.find((p) => p.id === id);
+    const post = pushes.get(id);
     const values = {};
     for (const [k, api] of due) {
       // 已试算的结果优先于旧的中间预估，不能在两次提交里分开推两次日期。
       if (post && Object.hasOwn(post.body, api)) {
         delete post.body[api];
-        plan.items = plan.items.filter((i) => !(i.id === id && i.kind === 'push' && i.field === k));
+        if (!replaced.has(id)) replaced.set(id, new Set());
+        replaced.get(id).add(k);
       }
       values[api] = after[k];
     }
@@ -181,7 +193,13 @@ export function reconcileSchedule(ctx, original, base, current, plan, projection
     const prev = { start: remote.estStarted, finish: remote.deadline };
     pending.push({ row, prev, target, values, error, fields: due.map(([k]) => k), after });
   }
-  plan.pushes = plan.pushes.filter((p) => Object.keys(p.body).length);
+  if (replaced.size)
+    plan.items = plan.items.filter(i => i.kind !== 'push' || !replaced.get(i.id)?.has(i.field));
+  plan.pushes = plan.pushes.filter(p => {
+    if (Object.keys(p.body).length) return true;
+    pushes.delete(p.id);
+    return false;
+  });
   if (!pending.length) return;
   const canPublish = pending.every((p) => !p.error);
   const code =
@@ -225,13 +243,17 @@ export function reconcileSchedule(ctx, original, base, current, plan, projection
     plan.suspendedCreates = [...suspended];
     plan.suspendedParents = [...groups].map((uid) => prior.get(uid)?.id).filter(Boolean);
   }
+  if (choice === 'project') {
+    const changing = new Set(pending.filter(p => !p.newTask).map(p => p.row.uid));
+    plan.items = plan.items.filter(i => i.kind !== 'same' || !changing.has(i.uid));
+  }
   for (const p of pending) {
     if (p.newTask) continue;
     const { row, prev, target } = p;
     const reason =
       '禅道 ' + prev.start + ' 至 ' + prev.finish + ' → ' + target.start + ' 至 ' + target.finish;
     if (choice === 'project') {
-      mergePush(plan, row, p.values, '已选择发布重算日期。' + reason);
+      mergePush(plan, pushes, row, p.values, '已选择发布重算日期。' + reason);
     } else {
       plan.pendingDates ??= [];
       plan.pendingDates.push({ id: row.id, fields: p.fields, after: p.after });

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { acquireLocalLock } from './local-lock.js';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { paths, expandPath, positiveID } from './config.js';
@@ -76,28 +77,9 @@ export function atomic(file, data) {
   fs.renameSync(tmp, file);
 }
 export async function withLock(fn) {
-  const file = path.join(paths().data, 'sync.lock');
-  if (fs.existsSync(file)) {
-    let pid;
-    try {
-      pid = Number(fs.readFileSync(file, 'utf8'));
-    } catch {}
-    if (!Number.isSafeInteger(pid) || pid < 1)
-      throw new Error('锁文件异常，请确认没有正在运行的同步并备份数据目录。');
-    try {
-      process.kill(pid, 0);
-      throw new Error('另一个同步正在执行，请稍后重试。');
-    } catch (e) {
-      if (e.code !== 'ESRCH') throw e;
-      fs.renameSync(file, file + '.stale-' + randomUUID());
-    }
-  }
-  exclusive(file, String(process.pid));
-  try {
-    return await fn();
-  } finally {
-    fs.unlinkSync(file);
-  }
+  const release = acquireLocalLock(path.join(paths().data, 'sync.lock'), Buffer.from(String(process.pid)),
+    '另一个同步正在执行，请稍后重试。');
+  try { return await fn(); } finally { await release(); }
 }
 const statePath = (id) => path.join(paths().data, 'states', validId(id) + '.json');
 const headPath = (exec) => path.join(paths().data, 'active', identity() + '-' + positiveID(exec) + '.json');

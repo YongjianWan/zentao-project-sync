@@ -1,5 +1,6 @@
 // 3.0 的同步记录只存必要业务字段，不持有登录信息。所有文件名由本机模块生成。
 import fs from 'node:fs';
+import { acquireLocalLock } from './local-lock.js';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
@@ -17,7 +18,18 @@ const stamp = (value) => {
 };
 const maxFile = 128 * 1024 * 1024;
 const key = (file) => (process.platform === 'win32' ? file.toLowerCase() : file);
-export const sameFile = (one, two) => key(path.resolve(one)) === key(path.resolve(two));
+export function sameFile(one, two) {
+  if (key(path.resolve(one)) === key(path.resolve(two))) return true;
+  try {
+    const a = fs.statSync(one, { bigint: true });
+    const b = fs.statSync(two, { bigint: true });
+    if (a.ino && b.ino) return a.dev === b.dev && a.ino === b.ino;
+    return key(fs.realpathSync.native(one)) === key(fs.realpathSync.native(two));
+  } catch {
+    // 文件不存在或不可访问时不推断两个不同路径为同一文件。
+    return false;
+  }
+}
 const header = 'hexu-v3';
 const now = () => new Date().toISOString();
 
@@ -46,14 +58,16 @@ export function readBytes(file) {
 export function ensureWritable(file, allowEmpty = false) {
   // 不截断文件。尽早发现只读、文件占用和缺少主文件权限，避免先写入禅道。
   if (fs.existsSync(file)) {
-    plainFile(file, '主计划', allowEmpty);
+    const info = plainFile(file, '主计划', allowEmpty);
+    check(info.nlink <= 1, '主计划有多个硬链接，替换文件会分出不同版本。已保留原件，请核实主计划路径。');
     fs.closeSync(fs.openSync(file, 'r+'));
   }
 }
-function exclusive(file, bytes) {
+function exclusive(file, bytes, created) {
   mkdir(path.dirname(file));
   const fd = fs.openSync(file, 'wx', 0o600);
   try {
+    created?.(fs.fstatSync(fd, { bigint: true }));
     fs.writeFileSync(fd, bytes);
     fs.fsyncSync(fd);
   } finally {
@@ -95,57 +109,12 @@ function load(file, kind) {
 }
 
 function lock(file) {
-  const nonce = randomUUID();
-  const busy = '另一窗口正在处理这份计划，请在处理结束后重新核对。';
-  if (fs.existsSync(file)) {
-    const previous = load(file, 'lock');
-    check(
-      previous && validId(previous.pid) && uuid(previous.nonce),
-      '本机锁记录异常，请核实当前是否正在同步。'
-    );
-    check(previous.pid !== process.pid, busy);
-    // 只回收确定已经退出的进程。无权探测、PID 复用或锁变化均视为忙碌。
-    try {
-      process.kill(Number(previous.pid), 0);
-      check(false, busy);
-    } catch (error) {
-      if (error.code !== 'ESRCH') throw Object.assign(new Error(busy), { http: 409 });
-    }
-    // 只有一个进程能回收指定旧锁。竞争者不能把刚建立的新锁误当作旧锁移走。
-    const stale = file + '.stale-' + previous.nonce;
-    try {
-      fs.mkdirSync(stale);
-      check(load(file, 'lock')?.nonce === previous.nonce, busy);
-      fs.renameSync(file, path.join(stale, 'lock'));
-    } catch {
-      check(false, busy);
-    }
-  }
-  // 在 NTFS 等支持硬链接的文件系统中只公布完整的锁记录。即使写入中途崩溃，
-  // 也不会留下阻挡后续恢复的空锁。无硬链接能力的卷仍需独占创建，不能覆盖他人的锁。
-  const bytes = seal('lock', { pid: process.pid, nonce });
-  const temp = file + '.' + nonce + '.tmp';
-  exclusive(temp, bytes);
-  try {
-    try {
-      fs.linkSync(temp, file);
-    } catch (error) {
-      if (!['EPERM', 'ENOSYS', 'ENOTSUP', 'EINVAL'].includes(error.code)) throw error;
-      exclusive(file, bytes);
-    }
-  } catch (error) {
-    check(error.code !== 'EEXIST', busy);
-    throw error;
-  } finally {
-    try {
-      fs.unlinkSync(temp);
-    } catch {
-      /* 临时锁不参与授权。 */
-    }
-  }
-  return () => {
-    if (load(file, 'lock')?.nonce === nonce) fs.unlinkSync(file);
-  };
+  const bytes = seal('lock', { pid: process.pid, nonce: randomUUID() });
+  return acquireLocalLock(file, bytes, '另一窗口正在处理这份计划，请在处理结束后重新核对。', (raw) => {
+    const previous = open(raw, 'lock');
+    check(previous && validId(previous.pid) && uuid(previous.nonce), '本机锁记录异常。');
+    return { pid: Number(previous.pid), nonce: previous.nonce };
+  });
 }
 
 export function scope(ctx, requireFile = true) {
@@ -166,7 +135,7 @@ export function scope(ctx, requireFile = true) {
       file &&
         path.isAbsolute(ctx.file) &&
         path.extname(file).toLowerCase() === '.mpp' &&
-        (process.platform !== 'win32' || (/^[a-z]:\\/i.test(file) && !file.slice(2).includes(':'))),
+        (process.platform !== 'win32' || (/^[a-z]:[\\/]/i.test(ctx.file) && !ctx.file.slice(2).includes(':'))),
       '请选择本机的 .mpp 主计划。',
       400
     );
@@ -182,16 +151,21 @@ export async function locked(s, fn, lockFile = false) {
   try {
     if (lockFile) {
       check(fs.existsSync(path.dirname(s.file)), '原主计划目录已移动，请先恢复原目录。');
+      let target = s.file;
+      if (fs.existsSync(target)) {
+        plainFile(target, '主计划', true);
+        target = fs.realpathSync.native(target);
+      }
       releaseFile = lock(
-        path.join(path.dirname(s.file), '.hexu-' + digest(key(path.basename(s.file))).slice(0, 16) + '.lock')
+        path.join(path.dirname(target), '.hexu-' + digest(key(path.basename(target))).slice(0, 16) + '.lock')
       );
     }
     return await fn();
   } finally {
     try {
-      releaseFile?.();
+      if (releaseFile) await releaseFile();
     } finally {
-      release();
+      await release();
     }
   }
 }
@@ -327,15 +301,28 @@ export function closeBatch(s, run) {
 }
 // 主文件与本机记录可能分属不同卷。先将版本、快照及即将切换的目标写入日志，
 // 再进行同卷原子替换。若断电恰好发生在切换之后，下次根据文件散列补齐版本指针。
-export function finalize(s, run, candidate, state) {
+export function finalize(s, run, candidate, state, candidateSha) {
+  const changed = '同步期间主计划已被修改，未替换文件。请重新核对。';
+  const badCopy = '待提交副本已变化，原计划未替换。';
+  const { sha, version: sourceVersion } = readBytes(s.file);
+  check(sha === run.source, changed);
   const bytes = readBytes(candidate);
+  check(!candidateSha || bytes.sha === candidateSha, badCopy);
   const version = { ...state, ...provenance(s), lastSync: now(), sha: bytes.sha };
   exclusive(snapshot(s, version.stamp), bytes.bytes);
   exclusive(statePath(s, version.stamp), seal('version', version));
-  const ready = { stamp: version.stamp, sha: hash(version) };
+  const ready = { stamp: version.stamp, sha: hash(version), sourceVersion };
   savePending(s, { ...run, ready });
-  check(readBytes(s.file).sha === run.source, '同步期间主计划已被修改，未替换文件。请重新核对。');
-  check(readBytes(candidate).sha === version.sha, '待提交副本已变化，原计划未替换。');
+  try {
+    const { sha: copySha, version: copyVersion } = readBytes(candidate);
+    check(copySha === version.sha && copyVersion === bytes.version, badCopy);
+    const { sha: currentSha, version: currentVersion } = readBytes(s.file);
+    check(currentSha === run.source && currentVersion === sourceVersion, changed);
+  } catch (error) {
+    // 用户在日志落盘期间又编辑了计划。保留请求回执，不把旧快照标成待切换版本。
+    savePending(s, { ...run, ready: null });
+    throw error;
+  }
   fs.renameSync(candidate, s.file);
   store(activePath(s), 'active', ready);
   closeBatch(s, run);
@@ -394,8 +381,12 @@ function overview(s, refs) {
   if (!record || record.owner !== s.owner) return { ...empty, ownerMatch: !record };
   const master = s.file || record.file;
   const restoreSource = recoverySource(s, refs);
-  const canRestore =
-    sameFile(master, record.file) && !!restoreSource?.file && fs.existsSync(restoreSource.file);
+  const available = sameFile(master, record.file) && !!restoreSource?.file && fs.existsSync(restoreSource.file);
+  const masterVersion = available && fs.existsSync(master) ? fileVersion(master, true) : 'missing';
+  // 进程可能在写入 ready 后、撤回过时版本之前退出。此时应先重新核对。
+  const stale = restoreSource?.ready?.sourceVersion &&
+    masterVersion !== 'missing' && masterVersion !== restoreSource.ready.sourceVersion;
+  const canRestore = available && !stale;
   const restoreToken = canRestore
     ? hash([
         s.id,
@@ -404,14 +395,14 @@ function overview(s, refs) {
         head?.stamp,
         pending?.batch,
         restoreSource.sha,
-        fs.existsSync(master) ? fileVersion(master, true) : 'missing',
+        masterVersion,
       ])
     : '';
   return {
     ...empty,
     ownerMatch: true,
     canRestore,
-    restoreKind: restoreSource?.ready ? 'verified' : pending && !pending.ready ? 'before' : 'latest',
+    restoreKind: stale ? '' : restoreSource?.ready ? 'verified' : pending && !pending.ready ? 'before' : 'latest',
     restoreToken,
     mapping: record.mapping,
     file: record.file,
@@ -448,6 +439,25 @@ export function lastReceipt(ctx) {
     return null;
   }
 }
+async function discardTarget(file, created) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!stat || !stat.isFile() || stat.isSymbolicLink() ||
+          stat.dev !== created.dev || stat.ino !== created.ino || stat.birthtimeNs !== created.birthtimeNs) return;
+      fs.unlinkSync(file);
+      return;
+    } catch (e) {
+      if (e.code === 'ENOENT') return;
+      if (attempt < 3 && ['EBUSY', 'EPERM', 'EACCES'].includes(e.code)) {
+        await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+        continue;
+      }
+      throw new Error('主计划未替换。临时恢复副本仍被占用，请检查主计划目录中的 ' + path.basename(file));
+    }
+  }
+}
+
 export async function restore(ctx, restoreToken) {
   const s = scope(ctx);
   return locked(
@@ -468,14 +478,20 @@ export async function restore(ctx, restoreToken) {
       ensureWritable(s.file, true);
       const backup = exists ? original(s, randomUUID()) : '';
       if (backup) exclusive(backup, fs.readFileSync(s.file));
-      const target = targetPath(s);
-      exclusive(target, copyOf.bytes);
       await ctx.check?.();
-      check(
-        overview(s, references(s)).restoreToken === restoreToken && readBytes(target).sha === source.sha,
-        '文件或恢复副本发生变化，保留原文件。'
-      );
-      fs.renameSync(target, s.file);
+      const target = targetPath(s);
+      let created;
+      try {
+        exclusive(target, copyOf.bytes, (stat) => { created = stat; });
+        check(
+          readBytes(target).sha === source.sha && overview(s, references(s)).restoreToken === restoreToken,
+          '文件或恢复副本发生变化，保留原文件。'
+        );
+        fs.renameSync(target, s.file);
+        created = null;
+      } finally {
+        if (created) await discardTarget(target, created);
+      }
       if (source.ready) {
         store(activePath(s), 'active', source.ready);
         closeBatch(s, refs.pending);

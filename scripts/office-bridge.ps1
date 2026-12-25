@@ -27,8 +27,54 @@ $extensions = @(
 )
 $schema31 = $false
 $scheduleChecks = @{}
+$caller = $null
+$registered = $false
+$savedDigest = $null
 
 function Stop-OfficePlan([string]$Reason) { throw ('HS|' + $Reason) }
+function Assert-OfficeRequest {
+    if (!$caller -or $caller.HasExited -or
+        [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$request.control.deadline) {
+        Stop-OfficePlan 'Project 处理超时或宿主已退出，已停止处理本轮副本。'
+    }
+}
+function Get-OfficeDigest([string]$File) {
+    $stream = [IO.File]::OpenRead($File)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
+    finally { $sha.Dispose(); $stream.Dispose() }
+}
+function Test-PrivateFolder {
+    $folder = [IO.Path]::GetDirectoryName($workFile)
+    $marker = [IO.Path]::Combine($folder,'.hexu-run')
+    if ($folder -ne [Environment]::CurrentDirectory -or
+        ($request.control.nonce -cnotmatch '^[0-9a-f-]{36}$') -or
+        ([IO.File]::GetAttributes($folder) -band [IO.FileAttributes]::ReparsePoint) -or
+        ([IO.File]::GetAttributes($marker) -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    return ([IO.FileInfo]::new($marker).Length -eq 36 -and [IO.File]::ReadAllText($marker) -ceq $request.control.nonce)
+}
+function Release-AbandonedCopy {
+    # 仅宿主已退出时接管本轮副本。不能扫描 TEMP，也不猜测其他进程的文件归属。
+    $folder=[IO.Path]::GetDirectoryName($workFile)
+    $expected=@{'working.mpp'=$request.control.source; 'bridge.ps1'=$request.control.script}
+    if ($savedDigest) { $expected['working.mpp']=$savedDigest }
+    for ($attempt=0; $attempt -lt 6; $attempt++) {
+        try {
+            if (!(Test-PrivateFolder)) { return }
+            foreach ($name in @('working.mpp','bridge.ps1')) {
+                $file = [IO.Path]::Combine($folder,$name)
+                if (![IO.File]::Exists($file)) { continue }
+                if (([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) -or
+                    (Get-OfficeDigest $file) -cne $expected[$name]) { return }
+                [IO.File]::Delete($file)
+            }
+            [IO.File]::Delete([IO.Path]::Combine($folder,'.hexu-run'))
+            [Environment]::CurrentDirectory = [IO.Path]::GetDirectoryName($folder)
+            [IO.Directory]::Delete($folder,$false)
+            return
+        } catch { Start-Sleep -Milliseconds (150 * ($attempt+1)) }
+    }
+}
 function Trace-OfficeStep([string]$Point) {
     if ($env:HS_OFFICE_DEV -eq '1') { [Console]::Error.WriteLine('Project ' + $Point) }
 }
@@ -140,11 +186,13 @@ function ConvertTo-PlanTime([string]$DateText, $Previous, [int]$DefaultHour) {
     return $day.AddHours($DefaultHour)
 }
 function Test-Ownership {
-    if ($app.Projects.Count -ne 1 -or $app.ActiveProject.FullName -ne $workFile) {
+    Assert-OfficeRequest
+    if ($app.Visible -or $app.Projects.Count -ne 1 -or $app.ActiveProject.FullName -ne $workFile) {
         Stop-OfficePlan 'Project 活动文件已切换。请关闭其他窗口后重试。'
     }
 }
 function Open-PrivateCopy([bool]$ReadOnly) {
+    Assert-OfficeRequest
     # NoAuto 禁止 Auto_Open，pjDoNotOpenPool 禁止打开共享资源池。
     if (!$app.FileOpenEx($workFile,$ReadOnly,$m,$m,$m,$m,$true,$m,$m,'MSProject.mpp',$m,4)) {
         Stop-OfficePlan 'Project 无法打开这份计划。请先在桌面版检查文件格式、加密及保护状态。'
@@ -174,6 +222,7 @@ function Read-OfficeResources {
     $script:byAccount = @{}
     $all = [Collections.Generic.List[object]]::new()
     foreach ($r in $app.ActiveProject.Resources) {
+        Assert-OfficeRequest
         if ($null -eq $r) { continue }
         $uid = [int]$r.UniqueID
         $account = ''
@@ -212,6 +261,7 @@ function Sync-OfficeDirectory($Directory, $Resources) {
     $written = 0
     Report-TemplateProgress 'write' 0
     foreach ($person in $Directory.users) {
+        Assert-OfficeRequest
         $account = [string]$person.account
         $identity = 'HS31|' + $Directory.siteKey + '|' + $account
         $display = [string]$person.realname
@@ -348,8 +398,24 @@ function Add-ExecutionFields($Row,$Task) {
         if (!$Row.owner -and $r.account) { $Row['owner'] = $r.account }
     }
     if (!$Row.summary) {
-        if (!$Row.active -or $assignments.Count -gt 1 -or $Task.SplitParts.Count -gt 1 -or
-            [double]$Task.OvertimeWork -gt 0 -or [double]$Task.Cost -gt 0 -or [double]$Task.ActualWorkProtected -gt 0) {
+        $complex = !$Row.active -or [double]$Task.OvertimeWork -gt 0 -or
+            [double]$Task.Cost -gt 0 -or [double]$Task.ActualWorkProtected -gt 0
+        # 顺序接力时每项资源可产生一段。签名和上次绑定仍须匹配，多余的拆分不得续写。
+        if ($assignments.Count -gt 1 -and $Task.SplitParts.Count -le $assignments.Count -and
+            !$complex -and !$Row.nativeRisk -and $schema31 -and
+            !$Row.manual -and !$Task.EffortDriven -and $Row.taskType -eq 'fixedDuration' -and !$Row.vendor) {
+            $shape = [Collections.Generic.List[string]]::new()
+            foreach ($segment in $Task.SplitParts) {
+                $shape.Add('S|' + (Get-PlanTimestamp $segment.Start) + '|' + (Get-PlanTimestamp $segment.Finish))
+            }
+            foreach ($a in $Task.Assignments) {
+                $shape.Add('A|' + $a.UniqueID + '|' + (Get-PlanTimestamp $a.Start) + '|' +
+                    (Get-PlanTimestamp $a.Finish) + '|' + [string]$a.Delay)
+            }
+            $Row['allocationSafe'] = $true
+            $Row['allocationShape'] = ($shape -join ';')
+        }
+        if ($complex -or $Task.SplitParts.Count -gt 1 -or $assignments.Count -gt 1) {
             $Row['nativeRisk'] = '请先核对非活动任务、多资源、拆分工时、加班、成本或受保护记录，不能自动覆盖。'
         }
         if ($Row.nativeRisk -or ($assignments.Count -gt 0 -and ($Row.actual -gt 0 -or ($Row.baselineWork -gt 0 -and !$schema31)))) {
@@ -391,6 +457,7 @@ function Read-PlanRows {
     $previous = 0
     foreach ($t in $tasks) {
         # Project 允许空白分隔行，保留原行，不给空白行创建编号。
+        Assert-OfficeRequest
         if ($null -eq $t) { continue }
         $uid = [int]$t.UniqueID
         $level = [int]$t.OutlineLevel
@@ -530,6 +597,135 @@ function Set-PlanFields($Task, $Changes, [bool]$NewRow) {
 }
 
 
+# 从 Project 的实际工作日历取下一段工作的起点，跨午休、下班和周末时不能直接加自然小时。
+function Get-NextWorkingMinute([datetime]$After, $Calendar) {
+    $next = [datetime]$app.DateAdd($After,1,$Calendar)
+    return $next.AddMinutes(-1)
+}
+
+# 核实逐人逐日投入。pjAssignmentTimescaledActualWork=10、pjTimescaleDays=4，返回分钟。
+# 只查日志涵盖的区间。合计还必须与整条分配一致，区间外即使有一天历史也不能漏过。
+function Test-AssignmentDays($Assignment, $Part, [bool]$Before) {
+    $expected = @{}
+    foreach ($day in $Part.days) { $expected[[string]$day.date] = [double]$day.hours * 60 }
+    if (!$expected.Count) {
+        if ([double]$Assignment.ActualWork -gt 0) { Stop-OfficePlan '【工时归属】原资源已有未能核实的投入。' }
+        return
+    }
+    $dates = @($expected.Keys | Sort-Object)
+    $start = ConvertTo-PlanTime $dates[0] $null 0
+    $finish = (ConvertTo-PlanTime $dates[-1] $null 0).AddDays(1).AddMinutes(-1)
+    $sum = [double]0
+    foreach ($cell in $Assignment.TimeScaleData($start,$finish,10,4,1)) {
+        $minutes = [double]$cell.Value
+        if (!$minutes) { continue }
+        $date = Get-PlanDate $cell.StartDate
+        $limit = [double]$expected[$date]
+        if (!$limit -or $minutes -gt ($limit+0.5) -or (!$Before -and [math]::Abs($minutes-$limit) -gt 0.5)) {
+            Stop-OfficePlan '【工时归属】Project 每日投入与报工日期或小时不一致。请核实补录、日历或手工分配。'
+        }
+        $expected.Remove($date)
+        $sum += $minutes
+    }
+    if ((!$Before -and $expected.Count) -or [math]::Abs($sum-[double]$Assignment.ActualWork) -gt 0.5) {
+        Stop-OfficePlan '【工时归属】未能完整核实该资源的逐日实际工时。'
+    }
+}
+
+function Set-AssignedExecution($Task,$Native,$Prior) {
+    $script:phase = '【工时归属】重算任务 UID ' + $Task.UniqueID + ' 的人员投入'
+    if (!$schema31 -or !$Prior.id -or $Prior.vendor -or $Task.Text20 -or $Task.Manual -or
+        [int]$Task.Type -ne 1 -or $Task.EffortDriven -or ($Prior.nativeRisk -and !$Prior.allocationSafe) -or
+        [double]$Task.Cost -gt 0 -or [double]$Task.ActualWorkProtected -gt 0 -or
+        ($Prior.actualStart -and $Prior.actualStart -ne $Native.realStarted) -or
+        ($Prior.actualFinish -and $Prior.actualFinish -ne $Native.finishedDate)) {
+        Stop-OfficePlan '【工时归属】当前分配有历史时刻、成本或排程保护，不能按人重写。'
+    }
+    $calendar = $app.ActiveProject.Calendar
+    foreach ($candidate in $app.ActiveProject.BaseCalendars) {
+        if ($candidate.Name -eq $Task.Calendar) { $calendar = $candidate; break }
+    }
+    $wanted=@{}
+    $sequence=@{}
+    foreach ($part in $Native.allocations) {
+        $res = $byAccount[[string]$part.account]
+        $identity = 'HS31|' + $request.directory.siteKey + '|' + $part.account
+        if (!$res -or [string]$res.Text30 -cne $identity -or [double]$res.MaxUnits -lt 1) {
+            Stop-OfficePlan '【工时归属】未能确认分配账号或资源最大单位，请核对人员及可用时间。'
+        }
+        $wanted[[int]$res.UniqueID]=$part
+        $sequence[[string]$part.account]=$sequence.Count
+    }
+    $assigned=@{}
+    foreach ($a in $Task.Assignments) {
+        $uid=[int]$a.ResourceUniqueID
+        $part=$wanted[$uid]
+        if (!$part -or [double]$a.Units -ne 1 -or [double]$a.ActualWork -gt ([double]$part.actual*60+0.5) -or [double]$a.Cost -gt 0 -or
+            [double]$a.ActualWorkProtected -gt 0 -or [int]$a.WorkContour -ne 0 -or [double]$a.OvertimeWork -gt 0) {
+            Stop-OfficePlan '【工时归属】原分配存在特殊投入比例、成本或无法核实的工时，不自动改动。'
+        }
+        if ([double]$a.ActualWork -gt 0) { Test-AssignmentDays $a $part $true }
+        $assigned[$uid]=$a
+    }
+    # 同一天保留来源顺序，不凭账号字典序重排实际投入。
+    $orderByDay = @{Expression={if ($_.days.Count) { @($_.days.date | Sort-Object)[0] } else {'9999-12-31'}}}
+    $ordered = @($Native.allocations | Sort-Object $orderByDay,@{Expression={$sequence[[string]$_.account]}})
+    $when = ConvertTo-WallTime $Native.realStarted
+    $cursor = $when
+    # 临时按固定单位排程，避免把接手人的开始偏移量叠加到整个任务的工期。
+    # 绝不删除原分配；旧 UID、基准、日期约束和每个人的累计工时均在保存重开后复核。
+    $Task.Type=0
+    $Task.EffortDriven=$false
+    foreach ($part in $ordered) {
+        $res=$byAccount[[string]$part.account]
+        $uid=[int]$res.UniqueID
+        if (!$assigned[$uid]) {
+            $new=$Task.Assignments.Add($m,[int]$res.ID)
+            if ([double]$new.Units -ne 1) { $new.Units=[double]1 }
+            $assigned[$uid]=$new
+        }
+    }
+    foreach ($part in $ordered) {
+        $a=$assigned[[int]$byAccount[[string]$part.account].UniqueID]
+        $minutes=([double]$part.actual+[double]$part.remaining)*60
+        if ([math]::Abs([double]$a.Work-$minutes) -gt 0.00001) { $a.Work=[double]$minutes }
+    }
+    [void]$app.CalculateProject()
+    foreach ($part in $ordered) {
+        $a=$assigned[[int]$byAccount[[string]$part.account].UniqueID]
+        $anchor=$cursor
+        if ($part.days.Count) {
+            $day=@($part.days.date | Sort-Object)[0]
+            $startDay=ConvertTo-PlanTime $day $null 0
+            if ($startDay -gt $anchor) { $anchor=$startDay }
+        }
+        $minutes=[double]$part.actual*60
+        $from=Get-NextWorkingMinute $anchor $calendar
+        if ($a.ActualStart -is [datetime]) { $from=$a.ActualStart }
+        else {
+            # 日志只提供日期。末人尚未开始时，按任务真实结束与 Project 日历排布日内工时。
+            if ($Native.finishedDate -and $part.account -ceq $ordered[-1].account -and $minutes -gt 0) {
+                $end = ConvertTo-WallTime $Native.finishedDate
+                if ([datetime]$app.DateAdd($from,$minutes,$calendar) -lt $end) {
+                    $from = [datetime]$app.DateSubtract($end,$minutes,$calendar)
+                }
+            }
+            if ($a.Start -ne $from) { $a.Start=$from }
+        }
+        if ($minutes -gt 0) { $cursor=[datetime]$app.DateAdd($from,$minutes,$calendar) }
+    }
+    [void]$app.CalculateProject()
+    $Task.Type=1
+    $Task.EffortDriven=$false
+    foreach ($part in $ordered) {
+        $a=$assigned[[int]$byAccount[[string]$part.account].UniqueID]
+        $actual=[double]$part.actual*60
+        $remaining=[double]$part.remaining*60
+        if ([math]::Abs([double]$a.ActualWork-$actual) -gt 0.00001) { $a.ActualWork=$actual }
+        if ([math]::Abs([double]$a.RemainingWork-$remaining) -gt 0.00001) { $a.RemainingWork=$remaining }
+    }
+}
+
 # 原生总额写入仅限普通明细。由 Project 按实际工期重算 PercentComplete，
 # 不以执行进度或 PercentWorkComplete 代填。时间按站点当地时刻解析，不做 UTC 偏移。
 function Set-NativeExecution($Task,$Native,$Prior) {
@@ -538,6 +734,10 @@ function Set-NativeExecution($Task,$Native,$Prior) {
     $script:phase = '更新第 ' + $Task.ID + ' 行的原生工时与实际日期'
     if ($Task.Summary -or $Task.Milestone -or !$Task.Active) {
         Stop-OfficePlan ('任务 UID ' + $uid + ' 不是活动明细。工时只能写入最末级执行任务。')
+    }
+    if ($Native.allocations) {
+        Set-AssignedExecution $Task $Native $Prior
+        return
     }
     if ($Prior.nativeRisk) { Stop-OfficePlan ('任务 UID ' + $uid + '。' + $Prior.nativeRisk) }
     $a = [double]$Native.consumed * 60.0
@@ -698,6 +898,7 @@ function Update-PrivateCopy($Request) {
             [string]$t.BaselineStart, [string]$t.BaselineFinish, [string]$t.BaselineWork)
     }
     foreach ($edit in $Request.updates) {
+        Assert-OfficeRequest
         $t = $uidMap[[int]$edit.uid]
         if (!$t) { Stop-OfficePlan '未找到被更新的任务。请重新核对原计划。' }
         $script:phase = '更新第 ' + $t.ID + ' 行'
@@ -744,6 +945,7 @@ function Update-PrivateCopy($Request) {
         $stack = [Collections.Generic.Stack[object]]::new()
         $stack.Push(@{parent=$parent;level=$level;index=0})
         while ($stack.Count) {
+            Assert-OfficeRequest
             $node = $stack.Pop()
             $siblings = $children[$node.parent]
             if ($node.index -ge $siblings.Count) { continue }
@@ -775,11 +977,14 @@ function Update-PrivateCopy($Request) {
     Test-Ownership
     if ($native.Count) {
         foreach ($t in $tasks) {
+            Assert-OfficeRequest
             if ($null -eq $t) { continue }
             $uid = [int]$t.UniqueID
             if ($native.ContainsKey($uid)) {
                 if ($native[$uid].splitConfirmed -and !$t.Summary) { Stop-OfficePlan '已确认的拆分未生成明细，请核对父任务。' }
+                if ($native[$uid].allocations) { $script:allocationUid=$uid }
                 Set-NativeExecution $t $native[$uid] $original[$uid]
+                $script:allocationUid=$null
             }
         }
         [void]$app.CalculateProject()
@@ -797,14 +1002,33 @@ function Update-PrivateCopy($Request) {
     }
     $script:phase = '保存并重新打开计划副本'
     Report-TemplateProgress 'save' 0
+    Test-Ownership
     if (!$app.FileSave()) { Stop-OfficePlan '副本保存失败。请检查磁盘空间和读写权限。' }
+    if ($app.Visible -or $app.Projects.Count -ne 1 -or $app.ActiveProject.FullName -ne $workFile) {
+        Stop-OfficePlan '保存时 Project 活动文件已切换，请关闭其他窗口后重试。'
+    }
     [void]$app.FileCloseEx(0,$true)
+    $script:savedDigest = Get-OfficeDigest $workFile
     Open-PrivateCopy $true
     $script:phase = '复核前置关系、比较基准与日历'
     foreach ($t in $app.ActiveProject.Tasks) {
         if ($null -eq $t) { continue }
         $old = $protected[[int]$t.UniqueID]
         if ($null -eq $old) { continue }
+        $parts = $native[[int]$t.UniqueID].allocations
+        if ($parts) {
+            $script:allocationUid=[int]$t.UniqueID
+            $script:phase='【工时归属】核实个人报工日期'
+            $byIdentity=@{}
+            foreach ($entry in $parts) { $byIdentity['HS31|' + $Request.directory.siteKey + '|' + $entry.account]=$entry }
+            foreach ($a in $t.Assignments) {
+                $part=$byIdentity[[string]$a.Resource.Text30]
+                if (!$part) { Stop-OfficePlan '【工时归属】重开后出现未核实的分配账号。' }
+                Test-AssignmentDays $a $part $false
+            }
+            $script:allocationUid=$null
+            $script:phase='复核前置关系、比较基准与日历'
+        }
         $now = @([string]$t.UniqueIDPredecessors, [string]$t.Calendar,
             [string]$t.BaselineStart, [string]$t.BaselineFinish, [string]$t.BaselineWork)
         for ($i=0; $i -lt $old.Count; $i++) {
@@ -855,6 +1079,15 @@ try {
     if ([IO.Path]::GetFileName($workFile) -ne 'working.mpp' -or [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($workFile)) -notmatch '^hexu-office-[A-Za-z0-9_-]+$') {
         Stop-OfficePlan '计划副本路径无效。'
     }
+    if (!(Test-PrivateFolder)) { Stop-OfficePlan '无法确认本轮临时目录。' }
+    $registered=$true
+    # 持有调用方进程句柄，不把复用的 PID 当作仍在等待的宿主。
+    $caller=Get-Process -Id ([int]$request.control.host) -ErrorAction SilentlyContinue
+    if ($caller -and ($caller.Handle -eq [IntPtr]::Zero -or
+        ([DateTimeOffset]$caller.StartTime).ToUnixTimeMilliseconds() -gt [long]$request.control.started)) {
+        $caller=$null
+    }
+    Assert-OfficeRequest
     $mutex = [Threading.Mutex]::new($false,'Local\HeXu.Project.Office.3')
     try { $owned = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
     if (!$owned) { Stop-OfficePlan '另一个窗口正在读取 Project，请稍后再试。' }
@@ -864,6 +1097,7 @@ try {
     $canObserve=$false
     try { Initialize-OfficeWitness; $canObserve=$true } catch { Trace-OfficeStep 'no-witness' }
     if (Get-Process -Name WINPROJ -ErrorAction SilentlyContinue) { Stop-OfficePlan '请先保存计划并退出桌面版 Project，再点击重新核对。' }
+    Assert-OfficeRequest
     $createdAfter=[DateTime]::UtcNow
     $app = New-Object -ComObject MSProject.Application
     if ($app.Projects.Count -ne 0 -or $app.Visible) { Stop-OfficePlan '检测到现有 Project 窗口。请保存并退出后重试。' }
@@ -887,12 +1121,13 @@ try {
         $message = '无法' + $phase + '。请使用标准模板并确认已退出 Project，文件未加密且可编辑。'
     }
     $result = @{ok=$false; error=$message}
+    if ($script:allocationUid) { $result['allocationUid']=$script:allocationUid }
 } finally {
     if ($null -ne $app) {
         try {
             if ($started) {
                 Trace-OfficeStep 'close'
-                if ($app.Projects.Count -eq 1 -and $app.ActiveProject.FullName -eq $workFile) { [void]$app.FileCloseEx(0,$true) }
+                if (!$app.Visible -and $app.Projects.Count -eq 1 -and $app.ActiveProject.FullName -eq $workFile) { [void]$app.FileCloseEx(0,$true) }
                 if ($app.Projects.Count -eq 0 -and !$app.Visible) {
                     # Project 的异步文件关闭及 COM 回调可能比 FileCloseEx 晚。
                     # 处理单线程消息，再复核当前状态，避免紧接着退出时挂起。
@@ -925,5 +1160,8 @@ try {
     }
     if ($owned) { [void]$mutex.ReleaseMutex() }
     if ($null -ne $mutex) { $mutex.Dispose() }
+    if ($savedDigest) { $result['savedDigest']=$savedDigest }
+    if ($registered -and (!$caller -or $caller.HasExited)) { Release-AbandonedCopy }
+    if ($caller) { $caller.Dispose() }
 }
 [Console]::Out.Write(($result | ConvertTo-Json -Compress -Depth 8))

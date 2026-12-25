@@ -5,12 +5,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 
 const SIG = Buffer.from('d0cf11e0a1b11ae1', 'hex');
-const scriptHash = '4fb13a512927343d70038acc33825ac31c3cd76092a50bb1a10ce15c411e9f79';
+const scriptHash = 'a3e67302822e08a8b2aeea3efa4c6c371bd9f77814d98ec23d02d9ffb64f1075';
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 const textKeys = new Set([
   'name',
@@ -62,6 +62,48 @@ const wall = (s) =>
   validDay(s.slice(0, 10));
 const seconds = (s) => Date.parse(s.replace(' ', 'T') + 'Z') / 1000;
 const sameMoment = (a, b) => (!a && !b) || (wall(a) && wall(b) && Math.abs(seconds(a) - seconds(b)) <= 5);
+function checkAllocation(ok, message) {
+  if (!ok) throw Object.assign(new Error('【工时归属】' + message), { allocation: true });
+}
+function validateAllocations(fields, people) {
+  const { allocations, consumed, left, status, realStarted, finishedDate } = fields.native;
+  const hours = (n) => Number.isFinite(n) && n >= 0 && Number.isSafeInteger(Math.round(n * 60000));
+  const accounts = new Set();
+  let used = 0, remaining = 0;
+  checkAllocation(
+    Array.isArray(allocations) && allocations.length > 0 &&
+      !fields.resourceAccount && !fields.vendor && consumed > 0 &&
+      (status === 'doing' || status === 'pause' || status === 'done' || (status === 'closed' && finishedDate)),
+    '仅支持已核实的内部执行明细，不能同时替换原资源。'
+  );
+  for (const entry of allocations) {
+    const { account, actual, remaining: rest, days } = entry || {};
+    checkAllocation(
+      people.has(account) && !accounts.has(account) && Array.isArray(days) &&
+        Object.keys(entry).every((k) => ['account', 'actual', 'remaining', 'days'].includes(k)) &&
+        hours(actual) && hours(rest) && actual + rest > 0 && (!rest || !remaining),
+      '分配账号缺失或重复、工时无效、或多人分担未核实的剩余工作。'
+    );
+    accounts.add(account);
+    let sum = 0;
+    const dates = new Set();
+    for (const day of days) {
+      checkAllocation(
+        validDay(day?.date) && Object.keys(day).length === 2 && !dates.has(day.date) &&
+          day.date >= realStarted.slice(0, 10) && (!finishedDate || day.date <= finishedDate.slice(0, 10)) &&
+          hours(day.hours) && day.hours > 0,
+        '个人工时的日志日期、消耗或实际起止不符。'
+      );
+      dates.add(day.date);
+      sum += day.hours;
+    }
+    checkAllocation(Math.abs(sum - actual) < 0.00001, '个人每日工时合计与个人已耗不符。');
+    used += actual;
+    remaining += rest;
+  }
+  checkAllocation(Math.abs(used - consumed) < 0.00001 && Math.abs(remaining - left) < 0.00001,
+    '个人分配与任务的累计消耗或剩余不符。');
+}
 function validateNative(value, newRow) {
   guard(value && typeof value === 'object' && !Array.isArray(value), '原生进度资料缺失。');
   if (value.splitConfirmed === true) {
@@ -79,12 +121,15 @@ function validateNative(value, newRow) {
         'finishedDate',
         'closedReason',
         'historyConfirmed',
+        'allocations',
       ].includes(k)
     ),
     '原生更新仅接受禅道执行数据，禁止直接写百分比或汇总工时。'
   );
   if (has(value, 'historyConfirmed'))
     guard(!newRow && value.historyConfirmed === true, '历史时刻调整须经明确核对且仅适用于已有任务。');
+  if (has(value, 'allocations'))
+    checkAllocation(!newRow && !value.historyConfirmed, '不能在新增子项或调整历史时刻时改写个人投入。');
   guard(['wait', 'doing', 'pause', 'done', 'cancel', 'closed'].includes(status), '禅道执行状态无效。');
   guard(
     [consumed, left].every(
@@ -270,6 +315,7 @@ function verifyChanges({ updates, additions, directory }) {
     guard(Number.isSafeInteger(uid) && uid > 0 && !seen.has(uid), 'Project 任务 UID 无效或重复。');
     seen.add(uid);
     verifyPatch(fields, false);
+    if (fields.native && has(fields.native, 'allocations')) validateAllocations(fields, people);
     identity(fields);
   }
   for (const row of additions) {
@@ -283,13 +329,12 @@ function canonical(file) {
     typeof file === 'string' && file && !file.includes('\0') && path.extname(file).toLowerCase() === '.mpp',
     '请选择扩展名为 .mpp 的标准项目计划。'
   );
-  const actual = path.resolve(file);
   if (process.platform === 'win32')
     guard(
-      /^[a-z]:\\/i.test(actual) && !actual.slice(2).includes(':'),
+      /^[a-z]:[/\\]/i.test(file) && !file.slice(2).includes(':') && !/[\x00-\x1f]/.test(file),
       '请将主计划保存到本机磁盘，再选择这份 MPP。'
     );
-  return actual;
+  return path.resolve(file);
 }
 function input(file) {
   const info = fs.lstatSync(file);
@@ -350,7 +395,71 @@ export function templateProgress(total, notify) {
     }
   };
 }
-function callOffice(payload, progress) {
+// 只重试本进程登记的副本。目录名或文件名本身不能作为清理依据。
+const officeLimit = 240000;
+const pendingCopies = new Set();
+const identity = (s) => [s.dev, s.ino, s.birthtimeMs].join(':');
+
+function putPrivate(run, name, contents) {
+  const fd = fs.openSync(path.join(run.dir, name), 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, contents);
+  } finally {
+    try {
+      const stat = fs.fstatSync(fd);
+      run.files.set(name, { id: identity(stat), size: stat.size, modified: stat.mtimeMs });
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+}
+function releasePrivate(run) {
+  if (run.active) return; // 超时后桥仍可能持有副本。
+  pendingCopies.delete(run);
+  clearTimeout(run.retry);
+  try {
+    const current = fs.lstatSync(run.dir);
+    if (!current.isDirectory() || current.isSymbolicLink() || identity(current) !== run.id) return;
+    if (run.empty) {
+      fs.rmdirSync(run.dir);
+      return;
+    }
+    const marker = path.join(run.dir, '.hexu-run');
+    const info = fs.lstatSync(marker);
+    if (!info.isFile() || info.nlink !== 1 || identity(info) !== run.files.get('.hexu-run')?.id ||
+        info.size !== run.nonce.length || fs.readFileSync(marker, 'utf8') !== run.nonce) return;
+    for (const name of ['working.mpp', 'bridge.ps1']) {
+      const original = run.files.get(name);
+      if (!original) continue;
+      const file = path.join(run.dir, name);
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat) continue;
+      // FileSave 可能以新文件替换副本，只接受桥在保存后核实的同一份内容。
+      if (!stat.isFile() || stat.nlink !== 1) return;
+      if (identity(stat) !== original.id || stat.size !== original.size || stat.mtimeMs !== original.modified) {
+        const known = name === 'working.mpp' ? run.saved || run.source : scriptHash;
+        if (stat.size > 128 * 1024 * 1024 || hash(fs.readFileSync(file)) !== known) return;
+      }
+      fs.unlinkSync(file);
+    }
+    fs.unlinkSync(marker);
+    run.empty = true;
+    fs.rmdirSync(run.dir); // 只移除空目录，不递归处理额外文件。
+  } catch (e) {
+    if (!['EBUSY', 'EPERM', 'EACCES'].includes(e.code)) return;
+    pendingCopies.add(run);
+    if (run.attempt < 6) {
+      run.retry = setTimeout(() => releasePrivate(run), 200 * 3 ** run.attempt++);
+      run.retry.unref?.();
+    }
+  }
+}
+function retryCopies() {
+  for (const run of [...pendingCopies]) releasePrivate(run);
+}
+process.once('exit', retryCopies);
+
+function callOffice(payload, progress, run) {
   guard(process.platform === 'win32', '直接读取 MPP 需要 Windows 和桌面版 Microsoft Project。');
   const binary = path.join(
     process.env.SystemRoot || 'C:\\Windows',
@@ -362,7 +471,7 @@ function callOffice(payload, progress) {
   const source = bridgeSource();
   // Windows 进程命令行存在 32767 字符限制。仅从本次隔离目录加载逐字节复核的静态脚本，
   // 启动命令没有文件名、账号或计划字段的插值。严格在校验后的同一字节数组上执行。
-  fs.writeFileSync(path.join(path.dirname(payload.file), 'bridge.ps1'), source, { flag: 'wx', mode: 0o600 });
+  putPrivate(run, 'bridge.ps1', source);
   const bootstrap = [
     "$ErrorActionPreference='Stop'",
     "$b=[IO.File]::ReadAllBytes([IO.Path]::Combine([Environment]::CurrentDirectory,'bridge.ps1'))",
@@ -370,7 +479,12 @@ function callOffice(payload, progress) {
     "if ($h -ne '" + scriptHash + "') { throw 'Office bridge checksum mismatch' }",
     '. ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($b)))',
   ].join(';');
-  const data = JSON.stringify(payload);
+  const started = Date.now();
+  const data = JSON.stringify({
+    ...payload,
+    control: { host: process.pid, nonce: run.nonce, started, deadline: started + officeLimit,
+      source: run.source, script: scriptHash },
+  });
   // 只传递 Office 进程需要的系统环境。不要把访问令牌或站点口令传给子进程。
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([name]) =>
@@ -381,35 +495,45 @@ function callOffice(payload, progress) {
   );
   env.Path = [path.dirname(binary), path.dirname(path.dirname(path.dirname(binary)))].join(';');
   return new Promise((resolve, reject) => {
+    let expired = false, timer;
+    const timeoutError = () => new Error(
+      'Project 处理超时，主计划未替换。正在等待本轮副本安全关闭，请确认 Project 已退出后再试。'
+    );
     const child = execFile(
       binary,
       ['-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-STA', '-Command', bootstrap],
       {
         windowsHide: true,
         encoding: 'utf8',
-        timeout: 240000,
         maxBuffer: 64 * 1024 * 1024,
         env,
         cwd: path.dirname(payload.file),
       },
       (error, stdout, stderr) => {
-        if (process.env.HS_OFFICE_DEV === '1' && stderr) process.stderr.write(stderr);
-        if (error)
-          return reject(
-            new Error(
-              error.killed
-                ? 'Project 处理超时，主计划未替换。请确认 Project 已退出，检查文件保护和打开提示后重试。'
-                : '无法启动本机 Project 组件。请检查 Windows PowerShell 5.1、桌面 Project 和本机执行策略。'
-            )
-          );
+        clearTimeout(timer);
+        run.active = false;
         let value;
         try {
           value = JSON.parse(stdout.replace(/^\uFEFF/, '').trim());
+          run.saved = value?.savedDigest;
         } catch {
           /* 不回显文件或脚本文本。 */
         }
-        if (!value?.ok || !Array.isArray(value.rows))
-          return reject(new Error(value?.error || '未收到完整的 Project 结果，请重试。'));
+        if (expired) {
+          releasePrivate(run);
+          return;
+        }
+        if (Date.now() - started >= officeLimit || error?.killed) return reject(timeoutError());
+        if (process.env.HS_OFFICE_DEV === '1' && stderr) process.stderr.write(stderr);
+        if (error) return reject(new Error('无法启动本机 Project 组件。请检查 Windows PowerShell 5.1、桌面 Project 和本机执行策略。'));
+        if (!value?.ok || !Array.isArray(value.rows)) {
+          const error = new Error(value?.error || '未收到完整的 Project 结果，请重试。');
+          if (Number.isSafeInteger(value?.allocationUid)) {
+            error.allocation = true;
+            error.allocationUid = value.allocationUid;
+          }
+          return reject(error);
+        }
         resolve({
           rows: value.rows,
           version: value.version,
@@ -421,13 +545,55 @@ function callOffice(payload, progress) {
         });
       }
     );
+    run.active = true;
+    // 硬超时会强制终止 PowerShell，绕过关闭本轮隐藏实例的 finally。
+    // 先结束调用，桥按同一截止时间主动退出。失去响应时不阻塞后续操作或宿主退出。
+    timer = setTimeout(() => {
+      expired = true;
+      child.unref?.();
+      child.stdin?.unref?.();
+      child.stdout?.unref?.();
+      child.stderr?.unref?.();
+      reject(timeoutError());
+    }, officeLimit);
     if (payload.reportProgress && progress) {
-      child.stderr.on('data', templateProgress(payload.directory.users.length, progress));
+      child.stderr.on('data', templateProgress(payload.directory.users.length, (event) => {
+        if (!expired) progress(event);
+      }));
     }
     child.stdin.on('error', () => {}); // 启动失败时 stdin 会先于退出事件关闭，由回调统一报错。
     child.stdin.end(data, 'utf8');
   });
 }
+function verifyAllocations(prior, current, parts, directory, siteKey, label) {
+  const expected = new Map(parts.map((p) => [p.account, p]));
+  checkAllocation(
+    prior.schema31 && !prior.vendor && !prior.manual && prior.taskType === current.taskType &&
+      current.constraintType === prior.constraintType && current.constraintDate === prior.constraintDate &&
+      current.nativeAssignments === expected.size && current.nativeResources.length === expected.size &&
+      (expected.size === 1 || (current.allocationSafe && current.allocationShape)),
+    label + '的排程约束或分配重开后无法安全续写。'
+  );
+  for (const assignment of current.nativeResources) {
+    const resource = directory.get(assignment.uid);
+    const part = expected.get(resource?.account);
+    checkAllocation(
+      resource?.managed && resource.siteKey === siteKey && part && assignment.units === 1 &&
+        near(assignment.actual, part.actual) && near(assignment.remaining, part.remaining) &&
+        near(assignment.work, part.actual + part.remaining),
+      label + '的账号、分配比例或逐人投入与预期不符。'
+    );
+    expected.delete(resource.account);
+  }
+  for (const old of prior.nativeResources) {
+    const saved = current.nativeResources.find((a) => a.assignmentUid === old.assignmentUid);
+    checkAllocation(
+      saved?.uid === old.uid && saved.units === old.units && saved.actual + hTolerance >= old.actual,
+      label + '出现资源替换、比例变化或工时减少，已保留原计划。'
+    );
+  }
+}
+
 function verifyResult(before, after, edits, resources, priorResources) {
   const byId = new Map(),
     byKey = new Set(),
@@ -457,7 +623,12 @@ function verifyResult(before, after, edits, resources, priorResources) {
   for (const { uid, fields } of edits.updates) {
     const row = byUid.get(uid);
     guard(row, '更新后无法按 UID 定位原始任务。');
-    compare(row, fields);
+    try {
+      compare(row, fields);
+    } catch (e) {
+      if (fields.native?.allocations) Object.assign(e, { allocation: true, allocationUid: uid });
+      throw e;
+    }
   }
   for (const added of edits.additions) {
     const row = byId.get(added.id),
@@ -544,13 +715,22 @@ function verifyResult(before, after, edits, resources, priorResources) {
           label + '的资源分配编号或比较基准发生变化。'
         );
       }
-      const allocations = (r) => r.nativeResources.map((a) => [a.uid, a.assignmentUid]);
-      guard(
-        change.resourceAccount
-          ? current.nativeAssignments === 1 && current.resourceAccount === change.resourceAccount
-          : JSON.stringify(allocations(current)) === JSON.stringify(allocations(prior)),
-        label + '的原生资源分配发生了额外变化。'
-      );
+      if (change.native?.allocations) {
+        try {
+          verifyAllocations(prior, current, change.native.allocations, directory, edits.directory.siteKey, label);
+        } catch (e) {
+          e.allocationUid = prior.uid;
+          throw e;
+        }
+      } else {
+        const allocations = (r) => r.nativeResources.map((a) => [a.uid, a.assignmentUid]);
+        guard(
+          change.resourceAccount
+            ? current.nativeAssignments === 1 && current.resourceAccount === change.resourceAccount
+            : JSON.stringify(allocations(current)) === JSON.stringify(allocations(prior)),
+          label + '的原生资源分配发生了额外变化。'
+        );
+      }
       if (!change.native && !current.summary) {
         guard(
           near(prior.actual, current.actual) &&
@@ -592,8 +772,9 @@ let busy = false;
 async function operate(file, target, edits, trial = false, progress) {
   guard(!busy, 'Project 正在处理另一份计划，请稍后重试。');
   busy = true;
-  let dir;
+  let run;
   try {
+    retryCopies();
     const source = input(file);
     const digest = hash(source);
     const before = lastRead?.digest === digest ? lastRead.result : null;
@@ -602,36 +783,46 @@ async function operate(file, target, edits, trial = false, progress) {
       await assertReady();
       return structuredClone(before);
     }
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hexu-office-'));
+    const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'hexu-office-'));
+    run = { dir, id: identity(fs.lstatSync(dir)), nonce: randomUUID(), files: new Map(), attempt: 0, source: digest };
+    putPrivate(run, '.hexu-run', run.nonce);
     const working = path.join(dir, 'working.mpp');
-    fs.writeFileSync(working, source, { flag: 'wx', mode: 0o600 });
+    putPrivate(run, 'working.mpp', source);
     const write = !!target || trial;
     const { priorRows, priorResources, ...result } = await callOffice({
       file: working,
       write,
       includePrior: write && !before,
       ...edits,
-    }, progress);
+    }, progress, run);
     guard(hash(input(file)) === digest, '处理期间主计划文件发生变化，请重新检查。');
     let finalDigest = digest;
     if (target || trial) {
       guard(before?.rows || Array.isArray(priorRows), '没有原件记录，不能验证保存结果。');
-      verifyResult(
-        before?.rows || priorRows,
-        result.rows,
-        edits,
-        result.resources,
-        before?.resources || priorResources
-      );
+      try {
+        verifyResult(
+          before?.rows || priorRows,
+          result.rows,
+          edits,
+          result.resources,
+          before?.resources || priorResources
+        );
+      } catch (error) {
+        if (!error.allocation && edits.updates.some((u) => u.fields.native?.allocations))
+          checkAllocation(false, error.message);
+        throw error;
+      }
       if (trial) return result;
       const output = input(working);
       finalDigest = hash(output);
+      guard(finalDigest === run.saved, '核对后 Project 副本已变化，原计划未替换。');
       fs.writeFileSync(target, output, { flag: 'wx', mode: 0o600 });
       guard(hash(input(target)) === finalDigest, '磁盘上的副本校验失败。');
     }
     lastRead = { digest: finalDigest, result: structuredClone(result) };
     return result;
   } catch (error) {
+    if (error.message?.includes('【工时归属】')) error.allocation = true;
     const messages = {
       EEXIST: '目标 MPP 已存在，请重新核对并使用新副本。',
       ENOENT: '找不到主计划或目标目录，请重新选择。',
@@ -644,18 +835,7 @@ async function operate(file, target, edits, trial = false, progress) {
     throw error;
   } finally {
     busy = false;
-    if (dir) {
-      // 只清理本轮写入的两个隔离文件和空目录。
-      try {
-        fs.unlinkSync(path.join(dir, 'bridge.ps1'));
-      } catch {}
-      try {
-        fs.unlinkSync(path.join(dir, 'working.mpp'));
-      } catch {}
-      try {
-        fs.rmdirSync(dir);
-      } catch {}
-    }
+    if (run) releasePrivate(run);
   }
 }
 // 在下发第一条任务之前做快速检查。预览后用户可能重新打开了 Project。

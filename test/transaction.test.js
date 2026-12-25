@@ -713,6 +713,20 @@ test('未确认创建且找不到候选，需核实后明确允许重试；权�
   assert.equal(writes.length, 1);
 });
 
+test('事务层从预览起第 15 分钟拒绝旧确认，重新核对可提交', async (t) => {
+  const { ctx, writes } = scene(t);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const first = await prepare(ctx);
+  now += 15 * 60000;
+  await assert.rejects(commit(ctx, first.token), /过期/);
+  assert.equal(writes.length, 0);
+  const next = await prepare(ctx);
+  now += 15 * 60000 - 1;
+  assert.equal((await commit(ctx, next.token)).created, 1);
+  assert.equal(writes.length, 1);
+});
+
 test('收到 ID 后详情暂不可读或本地保存失败，再次核对只补回原编号', async (t) => {
   const { ctx, api, post, clean, writes, rows } = scene(t);
   const get = api.getTask;
@@ -721,7 +735,13 @@ test('收到 ID 后详情暂不可读或本地保存失败，再次核对只补�
   };
   await assert.rejects(post(), (e) => e.partial.pending);
   api.getTask = get;
-  assert.equal((await prepare(ctx)).counts.recover, 1);
+  const pending = await prepare(ctx);
+  assert.equal(pending.counts.recover, 1);
+  assert.equal(pending.rows[0].id, '101');
+  assert.equal(pending.rows[0].pendingBinding, true);
+  assert.ok(pending.items.some(i => i.id === '101'));
+  assert.equal(pending.rows[0].planStart, (await api.getTask('101')).estStarted);
+  assert.equal(rows()[0].id, '');
   ctx.office.writePlan = async () => {
     throw new Error('模拟空间不足');
   };
@@ -731,6 +751,7 @@ test('收到 ID 后详情暂不可读或本地保存失败，再次核对只补�
   ctx.office.writePlan = office.writePlan;
   assert.equal((await post()).recovered, 1);
   assert.equal(rows()[0].id, '101');
+  assert.equal(rows()[0].pendingBinding, undefined);
   assert.equal(writes.length, 1);
   await clean();
 });

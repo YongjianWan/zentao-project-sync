@@ -14,7 +14,9 @@ import {
   hash,
   locked,
   readBytes,
+  references,
   sameFile,
+  scope,
   validId,
   ensureWritable,
 } from './transaction-store.js';
@@ -29,8 +31,8 @@ const validName = (n) =>
   !!n.trim() &&
   n.length <= 255 &&
   !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(n);
-const sameName = (a, b) =>
-  String(a).trim().normalize('NFKC').toLowerCase() === String(b).trim().normalize('NFKC').toLowerCase();
+const normalizedName = (v) => String(v).trim().normalize('NFKC').toLowerCase();
+const sameName = (a, b) => normalizedName(a) === normalizedName(b);
 const cleanID = (n) => {
   check(validId(n), '站点未返回可信编号，请先核实创建结果。');
   return String(n);
@@ -77,6 +79,60 @@ function journal(ctx) {
 function storeJournal(ctx, data) {
   atomic(statePath(ctx), JSON.stringify({ data, digest: hash(data) }));
 }
+// 事务版本落盘后，首发进度的末次写入可能因断电、磁盘或文件占用而缺失。
+// 仅以同一站点、项目、账号、原文件的已提交版本和回执判定完成，未决批次继续走原恢复路径。
+function publication(ctx, record) {
+  if (!record || record.complete || !record.ready || !validId(record.projectId)) return record;
+  const s = scope({ ...ctx, projectId: record.projectId, dir: projectFolder(ctx.root, ctx.site, record.projectId) });
+  const { head, pending } = references(s);
+  if (pending || !head?.receipt || head.owner !== s.owner || !sameFile(head.file, ctx.file)) return record;
+  return { ...record, complete: true, stamp: head.stamp };
+}
+export async function reconcilePublication(ctx) {
+  const prev = journal(ctx);
+  if (!prev || prev.complete || !prev.ready) return;
+  await locked({ dir: path.dirname(statePath(ctx)), file: ctx.file }, async () => {
+    const current = journal(ctx);
+    if (!current || current.complete || current.run !== prev.run) return;
+    const confirmed = publication(ctx, current);
+    if (confirmed.complete) storeJournal(ctx, confirmed);
+  });
+}
+
+// 不能以内容散列变化推定换了项目。正常编辑和首发回写都会改变文件内容。
+// 同路径重新使用须同时证实旧事务已完成、新文件为本域的全新未绑定明细。
+function canReusePath(ctx, rec, original, sha) {
+  const { rows, resources, schema31 } = original;
+  if (!schema31 || !resources?.some(r => r.managed && r.siteKey === rec.site) ||
+      resources.some(r => r.managed && r.siteKey !== rec.site)) return false;
+  if (rows.some(r => r.id || r.key || r.stamp || r.status || r.assignee || r.realStarted ||
+      r.finishedDate || r.planStart || r.planFinish || r.consumed || r.left || r.progress)) return false;
+  const names = new Set(rows.map(r => normalizedName(r.name)));
+  const seen = new Set();
+  for (let old = rec; old; old = old.previousRun ? archivedRecord(ctx, old.previousRun) : null) {
+    if (!old.complete || old.owner !== ownerKey(ctx) || old.sha === sha ||
+        !validId(old.projectId) || seen.has(old.run)) return false;
+    seen.add(old.run);
+    const s = scope({ ...ctx, projectId: old.projectId, dir: projectFolder(ctx.root, ctx.site, old.projectId) });
+    const { head, pending } = references(s);
+    if (!head || pending || head.owner !== s.owner || head.sha === sha) return false;
+    if (Object.values(head.bindings).some(b => names.has(normalizedName(b.local.name)))) return false;
+  }
+  return true;
+}
+const archivedPath = (ctx, run) => path.join(path.dirname(statePath(ctx)), 'history', hash([localKey(ctx.file), run]) + '.json');
+function archivedRecord(ctx, run) {
+  const saved = JSON.parse(readBytes(archivedPath(ctx, run)).bytes.toString('utf8'));
+  check(saved.digest === hash(saved.data) && saved.data?.run === run && saved.data.site === siteKey(ctx.site) &&
+    sameFile(saved.data.file, ctx.file), '原首发记录未能完整核实，未启动新项目。');
+  return saved.data;
+}
+// 保留旧记录和首发备份，仅确认提交后切换当前路径的活动首发记录。
+function archivePublication(ctx, rec) {
+  const archive = archivedPath(ctx, rec.run);
+  if (!fs.existsSync(archive)) atomic(archive, JSON.stringify({ data: rec, digest: hash(rec) }));
+  check(hash(archivedRecord(ctx, rec.run)) === hash(rec), '原首发记录未能完整保留，未启动新项目。');
+}
 function originalPlan(ctx, rec) {
   const folder = path.join(path.dirname(statePath(ctx)), 'originals', hash([rec.run, rec.file, rec.owner]));
   return path.join(folder, path.basename(ctx.file));
@@ -90,9 +146,10 @@ function preserveConfirmedPlan(ctx, rec) {
   }
   check(readBytes(destination).sha === rec.sha, '首发备份未通过核验，请检查本机文件。未提交新操作。');
 }
-export function provisionState(ctx) {
-  const rec = journal(ctx);
+export function provisionState(ctx, original) {
+  const rec = publication(ctx, journal(ctx));
   if (!rec) return null;
+  if (rec.complete && original && canReusePath(ctx, rec, original, readBytes(ctx.file).sha)) return null;
   return { complete: !!rec.complete, projectId: rec.projectId, ready: !!rec.ready, progress: describe(rec) };
 }
 function describe(rec) {
@@ -126,17 +183,21 @@ export async function makePlan(ctx, template, target, progress = () => {}) {
   ctx.ensure();
   progress({ message: '正在写入并核对 ' + users.length + ' 位人员的资源信息' });
   // 固定模板来自签入的程序资源，文件选择框不能改变模板来源。
-  const file = path.join(ctx.root, 'templates', 'standard-' + digest(template) + '.mpp');
-  if (!fs.existsSync(file)) exclusive(file, template);
-  check(readBytes(file).sha === digest(template), '标准模板缓存不完整，请恢复程序文件。');
-  const plan = await ctx.office.prepareTemplate(file, target, { users, siteKey: siteKey(ctx.site) }, progress);
+  const expected = digest(template);
+  const file = path.join(ctx.root, 'templates', 'standard-' + expected + '.mpp');
+  const cached = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (cached) check(cached.isFile() && !cached.isSymbolicLink() && cached.nlink === 1,
+    '标准模板缓存不是独立文件，不能自动修复。');
+  if (!cached || cached.size !== template.length || readBytes(file).sha !== expected) {
+    atomic(file, template);
+    check(readBytes(file).sha === expected, '标准模板缓存校验失败，请重新生成主计划。');
+  }
+  const site = siteKey(ctx.site);
+  const plan = await ctx.office.prepareTemplate(file, target, { users, siteKey: site }, progress);
   ctx.ensure();
+  const directory = new Set(plan?.resources?.filter(r => r.managed && r.siteKey === site).map(r => r.account));
   check(
-    plan?.schema31 &&
-      plan.rows?.length === 0 &&
-      users.every((u) =>
-        plan.resources?.some((r) => r.account === u.account && r.managed && r.siteKey === siteKey(ctx.site))
-      ),
+    plan?.schema31 && plan.rows?.length === 0 && users.every(u => directory.has(u.account)),
     '新文件的资源目录未能完整核实，请检查 Project 及人员目录。'
   );
   return { directoryCount: users.length };
@@ -166,22 +227,24 @@ function groupPlan(rows, name, byStage, issues) {
     const top = rById.get(root);
     const id = byStage && top?.summary ? root : 0;
     if (!groups.has(id))
-      groups.set(id, { key: String(id), name: id ? top.name : name + ' · 项目执行', roots: [], rows: [] });
+      groups.set(id, { key: String(id), name: id ? top.name : name + ' · 项目执行', roots: new Set(), rows: [] });
     const group = groups.get(id);
-    if (root && !group.roots.includes(root)) group.roots.push(root);
+    if (root) group.roots.add(root);
     group.rows.push(row);
   }
-  const list = [];
+  const list = [], names = new Set();
   for (const group of groups.values()) {
     if (!validName(group.name)) issues.push('执行名称为空或过长，请检查顶层阶段和项目名称。');
-    if (list.some((g) => sameName(g.name, group.name)))
+    const normalized = normalizedName(group.name);
+    if (names.has(normalized))
       issues.push('顶层阶段重名，请区分阶段名称后按阶段发布。');
+    names.add(normalized);
     const id = String(list.length + 1);
     for (const uid of group.roots) mapping[uid] = id;
     list.push({
       id,
       key: group.key,
-      roots: group.roots,
+      roots: [...group.roots],
       name: group.name,
       status: 'wait',
       ...span(byStage && group.key !== '0' ? [rById.get(Number(group.key)), ...group.rows] : rows),
@@ -283,15 +346,17 @@ export async function previewNew(ctx, body = {}, previous) {
       previous.sha === source.sha && previous.version === source.version,
       '原计划在核对后发生变化，请重新检查。'
     );
-  const rec = journal(ctx);
-  check(!rec?.complete, '此文件已完成首次发布，请直接打开原项目继续核对。');
-  const options = draftOptions(ctx, body, rec);
-  const { name, byStage, productId } = options;
+  const prior = publication(ctx, journal(ctx));
   const original =
     previous?.original ||
     (ctx.inspection?.file === ctx.file && ctx.inspection.version === source.version
       ? ctx.inspection.data
       : await ctx.office.readPlan(ctx.file));
+  const replacing = prior?.complete && canReusePath(ctx, prior, original, source.sha) ? prior : null;
+  const rec = replacing ? null : prior;
+  check(!rec?.complete, '此文件已完成首次发布，请直接打开原项目继续核对。');
+  const options = draftOptions(ctx, body, rec);
+  const { name, byStage, productId } = options;
   const { rows, projectSummary, resources } = original;
   check(Array.isArray(rows) && rows.length, '主计划尚未编制，请先在 Project 中填写明细并保存退出。', 400);
   check(
@@ -455,17 +520,18 @@ export async function previewNew(ctx, body = {}, previous) {
   const effective = projection?.output?.rows || rows;
   draft.rows = publicRows(effective);
   draft.members = membersFor(users, project, plan.creates);
-  const indices = new Map(rows.map((r) => [r.uid, r]));
+  const external = new Set(rows.filter(r => r.vendor).map(r => r.uid));
+  for (const item of plan.items) if (item.vendor) external.add(item.uid);
   draft.counts = {
     create: plan.creates.length,
     children: plan.creates.filter((c) => c.parentUid).length,
     local: plan.items.filter((i) => i.kind === 'local').length,
-    external: plan.creates.filter(
-      (c) => !c.group && (indices.get(c.uid)?.vendor || plan.items.some((i) => i.uid === c.uid && i.vendor))
-    ).length,
+    external: plan.creates.filter(c => !c.group && external.has(c.uid)).length,
   };
+  const byExecution = new Map(grouping.list.map(g => [g.id, []]));
+  for (const action of plan.creates) byExecution.get(String(action.body.executionID))?.push(action);
   for (let n = 0; n < draft.executions.length; n++) {
-    const assigned = plan.creates.filter((c) => String(c.body.executionID) === String(n + 1));
+    const assigned = byExecution.get(grouping.list[n].id);
     draft.executions[n].taskCount = assigned.length;
     grouping.list[n].accounts = undup([ctx.owner, ...assigned.map((c) => c.body.assignedTo)]);
   }
@@ -491,6 +557,7 @@ export async function previewNew(ctx, body = {}, previous) {
     routing,
     projection?.state,
     rec,
+    replacing,
     recovery,
     existing,
     execs,
@@ -509,6 +576,7 @@ export async function previewNew(ctx, body = {}, previous) {
     options,
     grouping,
     rec,
+    replacing,
     recovery,
     users,
     sha: source.sha,
@@ -520,6 +588,7 @@ export async function previewNew(ctx, body = {}, previous) {
 function newRecord(ctx, review) {
   return {
     run: randomUUID(),
+    previousRun: review.replacing?.run || review.rec?.previousRun || '',
     site: siteKey(ctx.site),
     owner: ownerKey(ctx),
     file: ctx.file,
@@ -552,7 +621,7 @@ async function ensureMembers(ctx, id, members, execution = false) {
 }
 export async function commitNew(ctx, p, token, tick = () => {}) {
   check(
-    p?.draft?.canApply && token && p.draft.token === token && Date.now() - p.createdAt < 15 * 60 * 1000,
+    p?.draft?.canApply && token && p.draft.token === token && Date.now() - p.createdAt < tx.PREVIEW_TTL_MS,
     '项目创建确认已失效，请重新检查主计划。'
   );
   const guard = async () => {
@@ -572,6 +641,7 @@ export async function commitNew(ctx, p, token, tick = () => {}) {
     check(fresh.draft.canApply && fresh.proof === p.proof, '文件、人员、权限或建项进度已变化，请重新核对。');
     const run = fresh.rec?.projectId || fresh.rec?.intent ? fresh.rec : newRecord(ctx, fresh);
     preserveConfirmedPlan(ctx, run);
+    if (fresh.replacing) archivePublication(ctx, fresh.replacing);
     await guard();
     const { project, members } = fresh.draft,
       { list } = fresh.grouping;
@@ -764,7 +834,14 @@ export async function commitNew(ctx, p, token, tick = () => {}) {
       const result = await tx.commit(scope, approved.token, tick);
       run.complete = true;
       run.stamp = result.stamp;
-      save();
+      try {
+        save();
+      } catch {
+        result.issues.push({
+          kind: 'warning', field: 'publication', name: project.name,
+          reason: '项目、任务和主计划均已核实。首发完成标记暂未保存，下次打开时将核对已提交版本。无需再次发布。',
+        });
+      }
       return {
         project: created,
         executions,

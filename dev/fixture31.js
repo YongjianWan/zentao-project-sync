@@ -113,11 +113,25 @@ export function fixture(t, init = [sampleRow(1)], options = {}) {
   };
   function render(f, { updates = [], additions = [], directory }) {
     const v = read(f);
-    if (directory) v.resources = makeDirectory(directory);
+    if (directory) {
+      // Project 更新目录时保留原有 UID，目录排序不能改变历史分配的人员。
+      const byAccount = new Map(v.resources.map((r) => [r.account, r]));
+      let nextUid = Math.max(0, ...v.resources.map((r) => r.uid));
+      for (const resource of makeDirectory(directory)) {
+        const existing = byAccount.get(resource.account);
+        if (existing) Object.assign(existing, { realname: resource.realname, name: resource.name });
+        else v.resources.push({ ...resource, uid: ++nextUid });
+      }
+    }
+    let lastAssignment = Math.max(
+      0,
+      ...v.rows.flatMap((r) => r.nativeResources?.map((a) => a.assignmentUid || 0) || [])
+    );
     for (const { uid, fields } of updates) {
       const r = v.rows.find((r) => r.uid === uid);
       const { native, releaseSummary, ...assign } = fields;
       Object.assign(r, assign);
+      if ('owner' in assign && 'ownerText' in r) r.ownerText = assign.owner;
       if (native && !native.splitConfirmed) {
         r.actual = native.consumed;
         r.remaining = native.left;
@@ -129,14 +143,41 @@ export function fixture(t, init = [sampleRow(1)], options = {}) {
         r.percent = native.finishedDate ? 100 : Math.floor((100 * r.actual) / (r.work || 1));
         r.workPercent = r.percent;
       }
-      if (r.resourceAccount && Array.isArray(r.nativeResources)) {
+      if (native?.allocations) {
+        assert.ok(directory && !assign.resourceAccount && !r.vendor, '分配必须同时核实内部人员目录');
+        const old = r.nativeResources || [];
+        r.nativeResources = native.allocations.map(({ account, actual, remaining }) => {
+          assert.ok(directory.users.some((user) => user.account === account));
+          const resource = v.resources.find((u) => u.account === account && u.managed);
+          assert.ok(resource, '测试目录中没有已核实的报工人');
+          const prev = old.find((a) => a.uid === resource.uid);
+          return {
+            baselineWork: 0, baselineStart: '', baselineFinish: '', units: 1,
+            ...prev,
+            uid: resource.uid,
+            assignmentUid: prev?.assignmentUid || ++lastAssignment,
+            actual, remaining, work: actual + remaining,
+          };
+        });
+        r.nativeAssignments = r.nativeResources.length;
+        const multiple = r.nativeAssignments > 1;
+        r.resourceAccount = multiple ? '' : native.allocations[0].account;
+        r.allocationSafe = multiple;
+        r.nativeRisk = multiple ? '请先核对多资源，不能自动覆盖。' : '';
+      } else if (r.resourceAccount && Array.isArray(r.nativeResources)) {
         r.nativeAssignments = 1;
-        r.nativeResources = [{ uid: v.resources.find((u) => u.account === r.resourceAccount)?.uid }];
+        const prev = r.nativeResources[0];
+        r.nativeResources = [{
+          ...prev,
+          uid: v.resources.find((u) => u.account === r.resourceAccount)?.uid,
+          assignmentUid: prev?.assignmentUid || ++lastAssignment,
+          actual: r.actual, remaining: r.remaining, work: r.work,
+        }];
       }
       if (releaseSummary) r.nativeResources = [];
       if (r.nativeStart !== undefined) {
-        r.nativeStart = r.start + ' 08:00:00';
-        r.nativeFinish = r.finish + ' 17:00:00';
+        if (!r.nativeStart?.startsWith(r.start)) r.nativeStart = r.start + ' 08:00:00';
+        if (!r.nativeFinish?.startsWith(r.finish)) r.nativeFinish = r.finish + ' 17:00:00';
       }
     }
     for (const added of additions) {

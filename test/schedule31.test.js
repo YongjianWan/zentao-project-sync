@@ -254,9 +254,13 @@ test('指派甲但乙完成，经理保留甲的计划时，乙的耗时不得�
   assert.equal(second.canApply, false);
   assert.equal(second.counts.conflict, 0);
 });
-test('采纳实际完成人，未发生过个人历史分配的明细可以按确认后的资源回填', async (t) => {
+test('采纳实际完成人，逐笔明细证实 8 小时都由乙投入才回填乙的资源', async (t) => {
   const f = fixture(t, [native(1, 18, 20)]);
   await f.publish();
+  f.siteApi.listTaskEfforts = async (id) => {
+    assert.equal(String(id), f.tasks[0].id);
+    return [{ id: '1', account: 'xu', date: date(18), consumed: 8, left: 0, work: '核实' }];
+  };
   Object.assign(f.tasks[0], {
     status: 'done',
     finishedBy: 'xu',
@@ -275,6 +279,31 @@ test('采纳实际完成人，未发生过个人历史分配的明细可以按�
   assert.equal(r.rows[0].resourceAccount, 'xu');
   assert.equal(r.rows[0].actual, 8);
   assert.equal(r.rows[0].owner, 'xu');
+  assert.equal(f.tasks[0].assignedTo, 'pm');
+});
+test('只知道乙完成，缺少报工明细时不能因为采纳完成人就把全部 8 小时转给乙', async (t) => {
+  const f = fixture(t, [native(1, 18, 20)]);
+  await f.publish();
+  Object.assign(f.tasks[0], {
+    status: 'done',
+    finishedBy: 'xu',
+    realStarted: h(18),
+    finishedDate: h(20, '17:00:00'),
+    assignedTo: 'pm',
+    consumed: '8',
+    left: '0',
+    progress: '100',
+  });
+  const p = await f.check();
+  const choices = { [p.items.find((i) => i.field === 'owner').code]: 'zentao' };
+  const take = await f.check(choices);
+  assert.ok(take.items.some((i) => i.kind === 'warning' && /工时/.test(i.reason)));
+  const r = await f.commit(take, choices);
+  assert.equal(r.rows[0].owner, 'xu');
+  assert.equal(r.rows[0].resourceAccount, 'chen');
+  assert.equal(r.rows[0].actual, 0);
+  assert.equal(r.rows[0].actualFinish, '');
+  assert.equal(r.rows[0].consumed, 8);
   assert.equal(f.tasks[0].assignedTo, 'pm');
 });
 test('同一文件相同写入内容复用试算，成员和线上记录有变仍须重新预演', async (t) => {

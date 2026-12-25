@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { evaluate, executionFields } from './rules.js';
 import { forecastNative, verifyForecast } from './native-preview.js';
+import { assignmentSignature, readEfforts, verifyEfforts } from './effort-allocation.js';
 import {
   check,
   hash,
@@ -30,7 +31,7 @@ export { status, restore, exportHandoff, lastReceipt } from './transaction-store
 import { delaysFor, reconcileSchedule } from './schedule.js';
 import { previewTeam, applyTeam } from './team-plan.js';
 const previews = new Map();
-const lifetime = 30 * 60 * 1000;
+export const PREVIEW_TTL_MS = 15 * 60 * 1000;
 const all = (object) => Object.entries(object || {});
 const index = (rows, field) => new Map(rows.map((row) => [row[field], row]));
 const byId = (a, b) => Number(a.id) - Number(b.id);
@@ -555,7 +556,8 @@ function authenticateBase(s, refs, ctx, source) {
     check(!head || head.owner === s.owner, '该项目由另一账号维护，请取得最新主计划及交接记录后接管。');
     const known = pending || head;
     check(
-      !known || sameFile(known.file, s.file) || !fs.existsSync(known.file),
+      !known || sameFile(known.file, s.file) || !fs.existsSync(known.file) ||
+        (!pending && ctx.displacedPlan?.(known.file) === true),
       '该项目已经登记一份主计划，请使用原文件，勿让副本覆盖当前版本。'
     );
   }
@@ -629,7 +631,7 @@ function executionFieldsSafe(t, fallback) {
     ] || fallback
   );
 }
-async function analyze(ctx, s, previous) {
+async function analyze(ctx, s, previous, allocationFallback = new Set()) {
   await ctx.check?.('remote');
   const source = readBytes(s.file);
   if (previous)
@@ -647,7 +649,7 @@ async function analyze(ctx, s, previous) {
   const current = await currentTasks(ctx, mapping, base, ops);
   const working = copy(rows);
   const recover = recovery(ctx, refs.pending, ops, working, base, current);
-  const plan = evaluate({
+  const inputs = {
     rows: working,
     base,
     current,
@@ -659,7 +661,14 @@ async function analyze(ctx, s, previous) {
     resources,
     mapping,
     choices: ctx.choices || {},
-  });
+    allocationFallback,
+  };
+  // 先做原有权限、绑定与取舍核验，之后只查询需要核对的任务。
+  let plan = evaluate(inputs);
+  if (plan.effortReviews?.length) {
+    const efforts = await readEfforts(ctx, plan.effortReviews.map(r => r.id));
+    plan = evaluate({ ...inputs, efforts });
+  }
   if (recover.items.length) {
     const identities = new Set(recover.items.map((i) => i.id).filter(Boolean));
     const localPending = new Set(recover.items.map((i) => i.uid));
@@ -731,6 +740,14 @@ async function analyze(ctx, s, previous) {
         previous?.projection
       );
     } catch (e) {
+      if (e.allocation && allocationFallback !== true && plan.updates.some(u => u.fields.native?.allocations)) {
+        // 能定位到具体行时只保护这一行。未知错误或连续多行失败时限制反复启动 Project。
+        const isolated = allocationFallback.size < 3 && plan.updates.some(
+          u => u.uid === e.allocationUid && u.fields.native?.allocations
+        );
+        const retry = isolated ? new Set([...allocationFallback, e.allocationUid]) : true;
+        return analyze(ctx, s, previous, retry);
+      }
       plan.blocked = true;
       plan.items.unshift({
         kind: 'issue',
@@ -837,13 +854,14 @@ export async function prepare(ctx) {
     const result = await analyze(ctx, s);
     const { rows, refs, plan, mapping, source, canApply, proof, counts } = result;
     const liveByID = index(result.current, 'id');
+    const people = new Map((ctx.users || []).map(u => [u.account, u.realname]));
     const token = canApply ? randomUUID() : null;
     if (token) {
       if (previews.size > 40) previews.delete(previews.keys().next().value);
       previews.set(s.id, {
         token,
         proof,
-        expires: Date.now() + lifetime,
+        expires: Date.now() + PREVIEW_TTL_MS,
         rows: copy(rows),
         projection: result.projection,
         projectSummary: result.projectSummary,
@@ -856,15 +874,26 @@ export async function prepare(ctx) {
         choices: copy(ctx.choices || {}),
       });
     }
+    // 预览补回已核实的编号和预计日期，真正的 key/stamp 只在成功保存后落到主计划。
+    const pendingIds = new Map(result.recover.links.map(link => [link.op.uid, link.id]));
+    const projected = result.projection && index(result.projection.output.rows, 'uid');
     return {
       token,
       canApply,
       blocked: !!plan.blocked,
       items: plan.items,
+      ...(plan.effortReviews?.length && {
+        effortReviews: plan.effortReviews.map(review => ({
+          ...review,
+          people: review.people.map(p => ({ ...p, ...(people.get(p.account) && { realname: people.get(p.account) }) })),
+        })),
+      }),
       counts,
       rows: withPeople(copy(rows), result.base.bindings).map((r) => {
+        if (!r.id && pendingIds.has(r.uid))
+          r = { ...r, id: pendingIds.get(r.uid), pendingBinding: true };
         if (!r.id && result.projection) {
-          const x = result.projection.output.rows.find((e) => e.uid === r.uid);
+          const x = projected.get(r.uid);
           if (x)
             return {
               ...r,
@@ -942,12 +971,13 @@ function targetForPlan(plan, stamp, receipts, restored, live) {
     update(receipt.uid, { ...identity, ...executionFields(receipt.remote), stamp });
   }
   const original = new Map(plan.rows.map((r) => [r.uid, r]));
+  const deferred = new Set(plan.plan.deferredIds);
   for (const { uid, fields } of updates.values()) {
     const source = original.get(uid);
     if (!source?.schema31) continue;
     const id = fields.id || source.id;
     const item = live.get(id);
-    if (!item || plan.plan.deferredIds.includes(id)) continue;
+    if (!item || deferred.has(id)) continue;
     fields.planStart = item.estStarted || '';
     fields.planFinish = item.deadline || '';
   }
@@ -1065,9 +1095,11 @@ function verifyPlan(result, before, changes, projection) {
   return linked;
 }
 
-function baseline(job, linked, current, stamp) {
+function baseline(job, linked, current, stamp, resources) {
   const bindings = {},
     deferred = new Set(job.plan.deferredIds || []);
+  const reviews = index(job.plan.effortReviews || [], 'id');
+  const allocated = new Set(job.plan.updates.filter(u => u.fields.native?.allocations).map(u => u.uid));
   for (const [id, row] of linked) {
     const prior = job.base.bindings[id];
     if (deferred.has(id)) {
@@ -1077,11 +1109,19 @@ function baseline(job, linked, current, stamp) {
       const remote = current.get(id);
       check(remote, '无法核实任务 #' + id + ' 的最新状态，保留原计划。');
       bindings[id] = { local: localCopy(row), remote };
+      const digest = job.plan.effortEvidence?.[id];
+      if (digest) {
+        const signature = allocated.has(row.uid) ? assignmentSignature(row, resources) : prior?.effort?.signature;
+        bindings[id].effort = { digest, ...(signature && { signature }) };
+      } else if (prior?.effort || reviews.has(id)) {
+        // 缺权、历史不明或手改时不得把当前分配认领为合序生成的记录。
+        bindings[id].effort = prior?.effort || { pending: true };
+      }
       if (
         row.schema31 &&
         row.resourceAccount &&
         row.owner !== row.resourceAccount &&
-        (prior?.local?.owner !== row.owner || prior?.local?.ownerOverride)
+        (prior?.local?.owner !== row.owner || prior?.local?.ownerOverride || reviews.has(id))
       )
         bindings[id].local.ownerOverride = true;
       const evidence = completedBy(remote);
@@ -1130,11 +1170,19 @@ function baseline(job, linked, current, stamp) {
 
 // 创建子项后禅道会重算已知父项。允许有子明细依据的汇总更新，不放宽其他任务的并发校验。
 async function refreshParents(ctx, job, remote, parents, receipts, createdIds) {
+  const grouped = new Map(), createdById = new Map(), byReceipt = index(receipts, 'id');
+  for (const [uid, id] of createdIds) createdById.set(id, uid);
+  for (const child of remote.values()) {
+    const id = String(child.parent);
+    if (!parents.has(id)) continue;
+    if (!grouped.has(id)) grouped.set(id, []);
+    grouped.get(id).push(child);
+  }
   for (const id of parents) {
     const before = remote.get(id);
     check(before, '无法确认父任务 #' + id + ' 的原始记录。');
     const after = await task(ctx, id, before.execution);
-    const children = [...remote.values()].filter((t) => String(t.parent) === id);
+    const children = grouped.get(id) || [];
     const included = children.filter(
       (t) => t.status !== 'cancel' && !['cancel', 'canceled', 'cancelled'].includes(t.closedReason)
     );
@@ -1179,10 +1227,10 @@ async function refreshParents(ctx, job, remote, parents, receipts, createdIds) {
           '父任务 #' + id + ' 出现未核实的子任务，请重新检查。'
         );
     }
-    const uid = job.base.bindings[id]?.local.uid ?? [...createdIds].find(([, n]) => n === id)?.[0];
+    const uid = job.base.bindings[id]?.local.uid ?? createdById.get(id);
     check(uid, '父任务 #' + id + ' 缺少主计划原行。');
     remote.set(id, after);
-    const receipt = receipts.find((r) => r.id === id);
+    const receipt = byReceipt.get(id);
     if (receipt) receipt.remote = after;
     else receipts.push({ id, uid, kind: 'aggregate', remote: after });
   }
@@ -1310,6 +1358,8 @@ async function execute(ctx, s, job, onProgress) {
     }
     const createdIds = new Map(recover.links.map((link) => [link.op.uid, link.id]));
     const parents = new Set();
+    const mapped = new Set(Object.values(mapping));
+    const adjusted = index(plan.adjustments || [], 'uid');
     for (const action of plan.creates) {
       const { uid, group, parentUid } = action;
       const body = { ...action.body };
@@ -1340,14 +1390,14 @@ async function execute(ctx, s, job, onProgress) {
         unbound(row, group) &&
           !job.base.bindings[row.id] &&
           validId(body.executionID) &&
-          Object.values(mapping).includes(String(body.executionID)),
+          mapped.has(String(body.executionID)),
         '待创建行的绑定或执行无效。'
       );
       const op = {
         batch: run.batch,
         kind: 'create',
         ...(group && { group: true }),
-        rowDefaults: fields(plan.adjustments?.find((e) => e.uid === uid)?.fields || {}, [
+        rowDefaults: fields(adjusted.get(uid)?.fields || {}, [
           'owner',
           'type',
           'estimate',
@@ -1430,7 +1480,8 @@ async function execute(ctx, s, job, onProgress) {
         '提交期间禅道任务 #' + id + ' 发生变化。主计划仍保留原件，请重新核对。'
       );
     }
-    const next = baseline(job, linked, final, stamp);
+    await verifyEfforts(ctx, plan.effortEvidence);
+    const next = baseline(job, linked, final, stamp, result.resources);
     const visible = withPeople(result.rows, next.bindings);
     const totals = {
       created,
@@ -1453,9 +1504,8 @@ async function execute(ctx, s, job, onProgress) {
       issues: issues.map((i) => fields(i, ['kind', 'uid', 'id', 'name', 'reason', 'field', 'execution'])),
     };
     await ctx.check?.('remote');
-    await guard(true);
-    check(readBytes(target).sha === candidate, '待提交的副本发生变化，请重新核对。');
-    const lastSync = finalize(s, run, target, next);
+    await guard();
+    const lastSync = finalize(s, run, target, next, candidate);
     report(total, '已完成主计划和线上记录核对');
     return {
       ok: true,

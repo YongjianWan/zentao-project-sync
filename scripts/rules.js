@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import { ownerReview, initialChildOwner } from './owner-review.js';
 import { inspectProgress, nativeRow, closeTime } from './native-progress.js';
+import { needsEfforts, reviewEfforts } from './effort-allocation.js';
 import {
   accountResolver,
   attachResources,
@@ -1034,23 +1035,22 @@ function linkedTask(ctx, row, out) {
     // 22.2 在未开工任务更新估算时同步重置剩余。已开工任务则不随估算改动。
     const recalc = body.estimate !== undefined && task.status === 'wait' && !feedback.consumed;
     if (recalc) feedback.left = body.estimate;
-    let n = inspectProgress(row, recalc ? { ...task, left: body.estimate } : task, local, remote);
-    if (row.schema31 && n.target && Number(n.target.consumed) > 0 && row.resourceAccount) {
-      const done = ['done', 'closed'].includes(task.status) && task.finishedDate;
-      const chosen = fields.owner || row.resourceAccount;
-      const operator = done ? task.finishedBy : task.assignedTo;
-      // 改派和关单不会转移已有资源的实际工时。当前处理人也不能证明全部历史属于他。
-      const uncertain = done && (!operator || task.ownerEvidence === 'uncertain');
-      const multiple =
-        operator && (operator !== chosen || (row.actual > 0 && row.resourceAccount !== operator));
-      if (uncertain || multiple) {
-        n = {
-          protect:
-            '已保留原生资源工时。禅道已耗 ' +
-            feedback.consumed +
-            ' 小时仍回传到执行列，请先核实工时归属，避免把不同人员的投入归给同一个人。',
-        };
-      }
+    let n;
+    const binding = ctx.base.bindings[id];
+    if (needsEfforts(row, task, binding, body.assignedTo || fields.owner)) {
+      const effort = reviewEfforts({
+        row, task, binding, entry: ctx.efforts?.get(id), users: ctx.users, resources: ctx.resources,
+        handler: body.assignedTo || task.assignedTo, proposed: fields.owner || row.owner,
+        pending: person.action === 'review',
+        fallback: ctx.allocationFallback === true || ctx.allocationFallback?.has(row.uid),
+      });
+      (out.effortReviews ??= []).push(effort.review);
+      if (effort.digest) (out.effortEvidence ??= {})[id] = effort.digest;
+      if (effort.explicitOwner) fields.owner = ctx.owner(effort.explicitOwner);
+      if (effort.swapping) fields.resourceAccount = effort.swapping;
+      n = effort.progress || {};
+    } else {
+      n = inspectProgress(row, recalc ? { ...task, left: body.estimate } : task, local, remote);
     }
     check(!n.issue, n.issue);
     if (n.review && review.warn('native', n.review, [row, task, local]) === 'accept' && n.protect)
@@ -1075,7 +1075,9 @@ function linkedTask(ctx, row, out) {
         'native',
         n.target.left !== feedback.left
           ? '任务取消。保留禅道原剩余 ' + feedback.left + ' 小时，原生剩余归零，不标记为完成。'
-          : '把累计已耗、剩余和真实时刻写入原生明细，由 Project 计算进度。',
+          : n.target.allocations
+            ? '按已核实的个人报工和剩余安排更新资源，按真实起止回填任务进度。'
+            : '把累计已耗、剩余和真实时刻写入原生明细，由 Project 计算进度。',
         {
           project: row.actual + ' / ' + row.remaining + ' h',
           zentao: n.target.consumed + ' / ' + n.target.left + ' h',
@@ -1255,6 +1257,8 @@ export function evaluate({
   manager = '',
   site = '',
   resources,
+  efforts,
+  allocationFallback,
 } = {}) {
   const out = empty();
   const original = rows;
@@ -1288,6 +1292,7 @@ export function evaluate({
     base,
     data,
     choices,
+    efforts, users, resources, allocationFallback,
     enhanced,
     owner: enhanced
       ? ((resolve) => (value) => {
@@ -1313,6 +1318,12 @@ export function evaluate({
     }
   }
   holdRelated(out, data);
+  if (out.effortReviews) {
+    const pending = new Set(out.items.filter(i => i.code).map(i => i.id));
+    const deferred = new Set(out.deferredIds);
+    out.effortReviews = out.effortReviews.filter(r => !deferred.has(r.id) || pending.has(r.id));
+    for (const id of deferred) if (out.effortEvidence) delete out.effortEvidence[id];
+  }
   if (enhanced) {
     verifyOutgoing(ctx, out, rows);
     if (!out.blocked) attachResources({ site, users }, original, rows, current, base, out, resources);
